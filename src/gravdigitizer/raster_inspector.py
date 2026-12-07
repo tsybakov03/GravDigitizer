@@ -57,7 +57,7 @@ def inspect_raster(file_path: Path) -> dict[str, object]:
         }
 
 
-def inspect_directory(input_dir: Path, output_csv: Path) -> None:
+def inspect_directory(input_dir: Path, output_csv: Path) -> tuple[int, int]:
     """Inspect TIFF files in a directory and export metadata and errors to CSV."""
     files = sorted(
         file_path
@@ -113,12 +113,17 @@ def inspect_directory(input_dir: Path, output_csv: Path) -> None:
             )
             writer.writerow(row)
 
-    print(f"\nReport saved: {output_csv}")
-    print(f"Processed: {len(files)} TIFF file(s)")
+    failed = sum(result["error"] is not None for result in results)
+    return len(files), failed
 
 
 if __name__ == "__main__":
-    inspect_directory(
+    processed, failed = inspect_directory(
         Path("data/input"),
         Path("data/output/raster_inventory.csv"),
+    )
+    print(
+        "Processed "
+        f"{processed} TIFF file(s); failed {failed}. "
+        "CSV: data/output/raster_inventory.csv"
     )
