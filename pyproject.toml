@@ -19,6 +19,7 @@ dependencies = [
     "scikit-image",
     "matplotlib",
     "pyyaml",
+    "tifffile",
 ]
 
 [project.scripts]
