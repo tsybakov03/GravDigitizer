@@ -1,15 +1,15 @@
 
 [build-system]
-requires = ["setuptools>=68"]
+requires = ["setuptools>=77"]
 build-backend = "setuptools.build_meta"
 
 [project]
 name = "gravdigitizer"
 version = "0.1.0"
-description = "Automated digitization of geophysical contour maps"
+description = "Automated digitization of geophysical contour maps using Python and computer vision"
 readme = "README.md"
 requires-python = ">=3.10"
-license = { file = "LICENSE" }
+license = "MIT"
 dependencies = [
     "numpy",
     "opencv-python",
@@ -22,10 +22,19 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest", "ruff"]
+dev = [
+    "pytest",
+    "ruff",
+]
 
 [tool.setuptools.packages.find]
 where = ["src"]
 
 [tool.pytest.ini_options]
+filterwarnings = ["ignore::rasterio.errors.NotGeoreferencedWarning"]
 testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 88
+target-version = "py310"
