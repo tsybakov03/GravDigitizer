@@ -221,3 +221,34 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# Private geophysical data
+data/input/
+data/intermediate/
+data/output/
+
+# Raster files
+*.tif
+*.tiff
+*.TIF
+*.TIFF
+
+# GIS files
+*.shp
+*.shx
+*.dbf
+*.prj
+*.gpkg
+*.gdb/
+
+# Python environments
+.venv/
+__pycache__/
+*.pyc
+
+# IDE
+.vscode/
+
+# Temporary files
+*.log
+.DS_Store
