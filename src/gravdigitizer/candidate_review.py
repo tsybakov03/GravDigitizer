@@ -172,6 +172,64 @@ def _native_points(
     return xy.tolist()
 
 
+def _historical_working_pixels(raw, report):
+    """Reproduce only the saved unbound, nonrectified working-pixel raster.
+
+    This is not a new registration or conversion to native coordinates. The
+    legacy automatic vector already uses the exact working pixel-centre grid.
+    Raw/report hashes are independently verified by the caller.
+    """
+    require(
+        report.get("resampled") is True
+        and report.get("rectified") is False
+        and report.get("working_pixel_coordinates") is True
+        and report.get("coordinate_space") == "pixel_centers_x_col_y_row"
+        and report.get("georef_status") == "none"
+        and report.get("georef_source") == "none"
+        and report.get("georef_approximate") is False
+        and all(
+            k in report and report[k] is None
+            for k in ("crs", "transform", "output_crs")
+        )
+        and report.get("gcp_input_count", 0) == 0
+        and report.get("gcp_input_source") is None,
+        "Only historical nonrectified, unbound working pixel coordinates are supported",
+    )
+    limit = report.get("requested_max_dimension")
+    require(type(limit) is int and limit > 0, "Missing exact historical max_dimension")
+    recorded = report.get("warnings")
+    require(isinstance(recorded, list), "Missing historical resize provenance")
+    pattern = re.compile(
+        r"Raster resampled from ([1-9][0-9]*)×([1-9][0-9]*) to ([1-9][0-9]*)×([1-9][0-9]*); affine adjusted"
+    )
+    matches = [pattern.fullmatch(w) for w in recorded if isinstance(w, str)]
+    matches = [m for m in matches if m is not None]
+    require(len(matches) == 1, "Missing or ambiguous historical resize dimensions")
+    ow, oh, w, h = map(int, matches[0].groups())
+    scale = limit / max(ow, oh)
+    require(
+        (w, h) == (report["width"], report["height"])
+        and max(ow, oh) > limit
+        and max(w, h) == limit
+        and (w, h) == (max(1, round(ow * scale)), max(1, round(oh * scale))),
+        "Historical resize dimensions are inconsistent",
+    )
+    image, _, original = read_original_pixels(raw, max_dimension=limit)
+    require(
+        original == (ow, oh) and image.shape[:2] == (h, w),
+        "Could not reproduce exact historical working raster dimensions",
+    )
+    return image, {
+        "grid": "working_pixel_centers",
+        "original_width": ow,
+        "original_height": oh,
+        "width": w,
+        "height": h,
+        "requested_max_dimension": limit,
+        "geographic_crs": None,
+    }
+
+
 def _verify_historical_optional(directory, item, paths, fp, got):
     """Check the bound historical report schema without importing OCR/inference."""
     names = (
@@ -277,13 +335,14 @@ class Sheet:
     draft_files: dict
     binding: dict
     image: bytes | None = None
+    working_grid: dict | None = None
 
 
 class ReviewJob:
     """Verify existing source manifest and optional exact completed historical draft.
 
-    No manual reference, geometry mutation or inference. Only cached native images
-    and display coordinates are served; original GeoDataFrames drive exports.
+    No manual reference, geometry mutation or inference. Cached source images
+    are native, or exact historical unbound working grids; source GeoDataFrames drive exports.
     """
 
     def __init__(self, manifest, draft_output=None):
@@ -383,6 +442,7 @@ class ReviewJob:
                 draft_files = {directory / k: v for k, v in outputs.items()}
                 draft_files[done_path] = done_sha
             raw_img, affine = None, None
+            working_grid = None
             width, height = report.get("width"), report.get("height")
             require(
                 type(width) is int and type(height) is int and width > 0 and height > 0,
@@ -392,6 +452,50 @@ class ReviewJob:
             space = report.get("coordinate_space")
             if item["disposition"] == "conflicting":
                 blocked = "Привязка помечена как конфликтная. Кандидаты остаются без решения; наложение не строится."
+            elif (
+                item["disposition"] == "pixel_only" and report.get("resampled") is True
+            ):
+                # Unlike world-coordinate sources, an explicitly unbound legacy
+                # result may already use a smaller *working* pixel grid. The
+                # original source reader reproduces that grid; do not scale or
+                # geographically reinterpret the candidate coordinates.
+                try:
+                    require(
+                        all(
+                            frame.crs is None
+                            or CRS.from_user_input(frame.crs)
+                            .name.lower()
+                            .startswith("undefined")
+                            for frame in frames.values()
+                        ),
+                        "Pixel-only candidate unexpectedly claims a geographic CRS",
+                    )
+                    raw_img, working_grid = _historical_working_pixels(
+                        paths["raw"], report
+                    )
+                    for frame in frames.values():
+                        for geometry in frame.geometry:
+                            _native_points(
+                                geometry,
+                                coordinate_space=space,
+                                affine=None,
+                                source_crs=None,
+                                vector_crs=None,
+                                width=width,
+                                height=height,
+                            )
+                except (
+                    ValueError,
+                    TypeError,
+                    OSError,
+                    RuntimeError,
+                    OverflowError,
+                ) as exc:
+                    raw_img, working_grid = None, None
+                    blocked = (
+                        "Не удалось точно воспроизвести рабочую пиксельную сетку по отчёту. Кандидаты остаются без решения. "
+                        + str(exc)
+                    )
             elif (
                 report.get("resampled") is not False
                 or report.get("rectified") is not False
@@ -548,6 +652,8 @@ class ReviewJob:
                     ]
                 ),
             }
+            if working_grid is not None:
+                binding["native"]["working_grid"] = working_grid
             self.sheets[name] = Sheet(
                 item,
                 paths,
@@ -560,6 +666,7 @@ class ReviewJob:
                 draft_files,
                 binding,
                 image,
+                working_grid,
             )
             self.recheck_sheet(name)
         self.binding = {
@@ -626,6 +733,12 @@ class ReviewJob:
                     "height": s.height,
                     "blocked": s.blocked,
                     "coordinate_space": s.report.get("coordinate_space"),
+                    "display_grid": "blocked"
+                    if s.blocked
+                    else "working_pixels"
+                    if s.working_grid
+                    else "native_pixels",
+                    "working_grid": s.working_grid,
                     "count": len(s.candidates),
                 }
                 for name, s in self.sheets.items()
@@ -641,6 +754,12 @@ class ReviewJob:
             "height": s.height,
             "source": s.paths["raw"].name,
             "coordinate_space": s.report.get("coordinate_space"),
+            "display_grid": "blocked"
+            if s.blocked
+            else "working_pixels"
+            if s.working_grid
+            else "native_pixels",
+            "working_grid": s.working_grid,
             "blocked": s.blocked,
             "candidates": s.candidates,
         }

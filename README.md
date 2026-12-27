@@ -2,7 +2,7 @@
 
 Automated candidate digitization of scanned geophysical contour maps using Python, computer vision and GIS. Exports isocontour lines with optional numeric gravity anomaly attributes; preserves geometric and label uncertainty. This is a reviewable digitizer, not a fully validated interpretation system.
 
-**Version 0.4.0 (experimental)** adds an independent offline assisted candidate review mode, without changing automatic extraction or inference. Version 0.3.9 added a validated manifest-preparation helper and bilingual native-workflow quickstart. Version 0.3.8 added a reproducible completed-report automatic batch runner. Version 0.3.7 added a separate read-only survey-profile overlap audit. Version 0.3.6 added a separate opt-in automatic OCR **draft-value** pass for an explicitly confirmed calibration, without modifying candidate geometry. Version 0.3.5 added a read-only neighboring contour value audit; version 0.3.2 added optional gap-first local OCR review, with conflict and geometry safeguards. Version 0.3.1 added optional offline, independently verified hydrographic overlay evidence. Version 0.3.0 added opt-in gravity-line selection, OCR-supported numeric label separation/reconnection and hachure evidence/inference. The previous all-ink candidate extraction mode remains the default. Version 0.2.1 introduced local RapidOCR review and a read-only quality audit (`qc`).
+**Version 0.4.1 (experimental)** adds exact historical unbound working-pixel images to the separate review mode. Version 0.4.0 added offline assisted candidate review, without changing automatic extraction or inference. Version 0.3.9 added a validated manifest-preparation helper and bilingual native-workflow quickstart. Version 0.3.8 added a reproducible completed-report automatic batch runner. Version 0.3.7 added a separate read-only survey-profile overlap audit. Version 0.3.6 added a separate opt-in automatic OCR **draft-value** pass for an explicitly confirmed calibration, without modifying candidate geometry. Version 0.3.5 added a read-only neighboring contour value audit; version 0.3.2 added optional gap-first local OCR review, with conflict and geometry safeguards. Version 0.3.1 added optional offline, independently verified hydrographic overlay evidence. Version 0.3.0 added opt-in gravity-line selection, OCR-supported numeric label separation/reconnection and hachure evidence/inference. The previous all-ink candidate extraction mode remains the default. Version 0.2.1 introduced local RapidOCR review and a read-only quality audit (`qc`).
 
 ## Install on Windows
 
@@ -40,7 +40,7 @@ gravdigitizer evaluate output/contours.shp independent-reference.shp --tolerance
 
 Each digitization creates JSON with coordinate/projection provenance, working-image dimensions, warnings, candidate counts, labels/nulls and anchors. `--preview` creates a full working-resolution PNG with green assigned lines, orange unassigned lines, blue label anchors. `--export-anchors` saves anchor CSV for correction. Confidence fields are heuristic, not calibrated probabilities. Verify line extraction and OCR against the underlying map before scientific or engineering use.
 
-## Separate assisted candidate review (0.4.0)
+## Separate assisted candidate review (0.4.1)
 
 ```powershell
 .\.venv\Scripts\python.exe -m gravdigitizer review-candidates completed-manifest.json --session review-work
@@ -52,8 +52,12 @@ A local browser on `127.0.0.1` shows exact native-source imagery and existing
 whole candidate geometry. Confirm, reject, defer or revisit candidates, with
 zoom, context overlay and atomic autosave to a separate session directory.
 Source manifests, historical completed draft bindings, raw/sidecar/report and
-vector hashes are verified; altered, resampled or unsupported sources are
-refused or explicitly blocked. Native pixel-only sheets are kept unreferenced.
+vector hashes are verified; altered or unsupported sources are refused or
+explicitly blocked. World-coordinate sheets still require native, nonrectified
+and nonresampled georeferencing. Historical unbound pixel-only sheets with
+exact recorded resize provenance are shown on their original **working-pixel
+grid**, not native pixels; they remain unreferenced. If that grid cannot be
+reproduced, the sheet is blocked and its candidates stay pending.
 Geometry confirmation does not verify Z; existing numeric values may be
 explicitly verified but are never changed, and NULL remains NULL. Export
 creates fresh per-sheet/source-layer *assisted*, rejected and pending GPKGs
