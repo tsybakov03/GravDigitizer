@@ -374,6 +374,13 @@ def _build_parser() -> argparse.ArgumentParser:
         help="label mode: same world-file used when digitizing",
     )
     review.add_argument("--overwrite", action="store_true")
+    candidate_review = sub.add_parser(
+        "review-candidates", help="offline assisted review of completed automatic candidates; no input changes"
+    )
+    candidate_review.add_argument("manifest", type=Path, help="exact completed source manifest")
+    candidate_review.add_argument("--session", type=Path, required=True, help="separate review session folder (fresh or exact resume)")
+    candidate_review.add_argument("--draft-output", type=Path, help="optional exact completed automatic draft directory")
+    candidate_review.add_argument("--no-browser", action="store_true", help="print the local review URL without opening a browser")
     return parser
 
 
@@ -1310,6 +1317,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _digitize(args)
     if args.command == "review":
         return _review(args)
+    if args.command == "review-candidates":
+        from gravdigitizer.candidate_review import serve_review
+        try:
+            return serve_review(args.manifest, args.session, args.draft_output, open_browser=not args.no_browser)
+        except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+            print(f"Review not started: {error}", file=sys.stderr)
+            return 2
     if args.command == "merge":
         return _merge(args)
     if args.command == "qc":
