@@ -375,6 +375,7 @@ def test_merge_and_clip_polygon_cli(tmp_path):
     assert (tmp_path / "merged.provenance.json").exists()
     reference = tmp_path / "reference.gpkg"
     pred["Z_mGal"] = 385.0
+    pred["dg"] = 385.0
     pred.to_file(reference, driver="GPKG")
     polygon = tmp_path / "frame.json"
     polygon.write_text(
@@ -393,6 +394,8 @@ def test_merge_and_clip_polygon_cli(tmp_path):
                 str(polygon),
                 "--clip-crs",
                 "EPSG:32650",
+                "--reference-value-field",
+                "dg",
                 "--reference-value-scale",
                 "-0.1",
             ]
@@ -401,6 +404,7 @@ def test_merge_and_clip_polygon_cli(tmp_path):
     )
     report = json.loads(metrics.read_text())
     assert report["recall"] == 1.0 and report["label_accuracy_matched"] == 1.0
+    assert report["reference_value_field"] == "dg"
 
 
 def test_unsigned_ocr_is_review_candidate_only_even_with_calibration(

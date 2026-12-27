@@ -150,6 +150,8 @@ gravdigitizer evaluate output/contours.shp reference.shp --tolerance-m 50 --valu
 
 `--clip-raster` uses the full raster extent including blank border; for precise comparison use `--clip-bounds XMIN YMIN XMAX YMAX` or `--clip-polygon frame.json --clip-crs CRS` with the reviewed footprint. Polygon JSON is either `[[x1,y1],[x2,y2],...]` or GeoJSON Polygon. Both line layers require a known CRS, independent of the extraction. Value matching is meaningful only if both layers use the same verified units/convention. Proximity precision is not a false-positive rate if the reference is incomplete. Reference coverage and label coverage must accompany metrics. The user-provided archive and reference are not distributed with this repository.
 
+Label metrics default to the `Z_mGal` field when present. For other schemas, select fields explicitly with `--prediction-value-field` and `--reference-value-field` (for example, `dg` in a manually digitized layer). Apply `--prediction-value-scale` or `--reference-value-scale` only for a separately verified encoding; a missing explicitly requested field is an error.
+
 ## Tests
 
 `python -m pytest -q` uses synthetic fixtures; CI runs on Ubuntu and Windows. No private raster or vector test fixture is installed or published. The project still requires quality checks on each new map style, including unbound scans without reliable control, complex legend text and adjacent sheet merging.

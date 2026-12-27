@@ -210,6 +210,14 @@ def _build_parser() -> argparse.ArgumentParser:
     e.add_argument("--prediction-crs")
     e.add_argument("--reference-crs")
     e.add_argument(
+        "--prediction-value-field",
+        help="numeric prediction field for label metrics (defaults to Z_mGal when present)",
+    )
+    e.add_argument(
+        "--reference-value-field",
+        help="numeric reference field for label metrics (defaults to Z_mGal when present)",
+    )
+    e.add_argument(
         "--reference-value-scale",
         type=float,
         default=1.0,
@@ -1039,6 +1047,8 @@ def _evaluate(args):
             value_tolerance=args.value_tolerance,
             prediction_crs=args.prediction_crs,
             reference_crs=args.reference_crs,
+            prediction_value_field=args.prediction_value_field,
+            reference_value_field=args.reference_value_field,
             reference_value_scale=args.reference_value_scale,
             prediction_value_scale=args.prediction_value_scale,
             clip_to=clip_to,

@@ -70,8 +70,9 @@ def _records(
     frame: gpd.GeoDataFrame,
     clip: BaseGeometry | None,
     value_scale: float = 1.0,
+    value_field: str | None = None,
 ) -> list[tuple[LineString, float | None]]:
-    values = frame["Z_mGal"] if "Z_mGal" in frame.columns else [None] * len(frame)
+    values = frame[value_field] if value_field is not None else [None] * len(frame)
     result: list[tuple[LineString, float | None]] = []
     for geom, raw_value in zip(frame.geometry, values):
         if geom is None or geom.is_empty:
@@ -164,6 +165,8 @@ def evaluate_contours(
     value_tolerance: float = 0.01,
     prediction_crs: Any = None,
     reference_crs: Any = None,
+    prediction_value_field: str | None = None,
+    reference_value_field: str | None = None,
     prediction_value_scale: float = 1.0,
     reference_value_scale: float = 1.0,
     clip_to: BaseGeometry | Sequence[float] | None = None,
@@ -182,7 +185,8 @@ def evaluate_contours(
     a match, and zero remains a legitimate value. Conditional accuracy counts
     only predicted labeled geometry near a known reference label. These are
     proximity metrics, not topological or one-to-one feature matching. Ratios
-    with zero denominators are returned as None (JSON null). Numeric label
+    with zero denominators are returned as None (JSON null). Value fields default
+    to ``Z_mGal`` when present; select other fields explicitly. Numeric label
     scales default to one. When the input/reference uses encoded values, supply
     an explicit scale (including sign, if verified). The files are not changed.
     """
@@ -195,6 +199,22 @@ def evaluate_contours(
             raise ValueError("Value scales must be finite and nonzero")
     predicted = _read(prediction, prediction_crs)
     reference_frame = _read(reference, reference_crs)
+    for label, frame, field in (
+        ("Prediction", predicted, prediction_value_field),
+        ("Reference", reference_frame, reference_value_field),
+    ):
+        if field is not None and field not in frame.columns:
+            raise ValueError(f"{label} value field {field!r} is missing")
+    prediction_field = (
+        prediction_value_field
+        if prediction_value_field is not None
+        else ("Z_mGal" if "Z_mGal" in predicted.columns else None)
+    )
+    reference_field = (
+        reference_value_field
+        if reference_value_field is not None
+        else ("Z_mGal" if "Z_mGal" in reference_frame.columns else None)
+    )
     metric = _metric_crs(reference_frame, predicted)
     clip: BaseGeometry | None = None
     if clip_to is not None:
@@ -208,17 +228,35 @@ def evaluate_contours(
         )
     elif clip_crs is not None:
         raise ValueError("clip_crs is only meaningful with clip_to")
-    raw_prediction = _records(predicted.to_crs(metric), None, prediction_value_scale)
+    raw_prediction = _records(
+        predicted.to_crs(metric),
+        None,
+        prediction_value_scale,
+        value_field=prediction_field,
+    )
     raw_reference = _records(
-        reference_frame.to_crs(metric), None, reference_value_scale
+        reference_frame.to_crs(metric),
+        None,
+        reference_value_scale,
+        value_field=reference_field,
     )
     pred = (
-        _records(predicted.to_crs(metric), clip, prediction_value_scale)
+        _records(
+            predicted.to_crs(metric),
+            clip,
+            prediction_value_scale,
+            value_field=prediction_field,
+        )
         if clip is not None
         else raw_prediction
     )
     ref = (
-        _records(reference_frame.to_crs(metric), clip, reference_value_scale)
+        _records(
+            reference_frame.to_crs(metric),
+            clip,
+            reference_value_scale,
+            value_field=reference_field,
+        )
         if clip is not None
         else raw_reference
     )
@@ -267,6 +305,8 @@ def evaluate_contours(
         "metric_crs": metric.to_string(),
         "tolerance_m": float(tolerance_m),
         "value_tolerance_mgal": float(value_tolerance),
+        "prediction_value_field": prediction_field,
+        "reference_value_field": reference_field,
         "prediction_value_scale": float(prediction_value_scale),
         "reference_value_scale": float(reference_value_scale),
         "clipped": clip is not None,

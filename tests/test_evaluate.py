@@ -118,3 +118,31 @@ def test_explicit_value_encoding_scale():
     assert ref["Z_mGal"].iloc[0] == 385
     with pytest.raises(ValueError, match="nonzero"):
         evaluate_contours(pred, ref, reference_value_scale=0)
+
+
+def test_explicit_value_fields_support_manual_reference_schema():
+    pred = _frame([[(0, 0), (100, 0)]], [-35.0])
+    ref = gpd.GeoDataFrame(
+        {"dg": [350.0]},
+        geometry=[LineString([(0, 0), (100, 0)])],
+        crs="EPSG:3857",
+    )
+
+    result = evaluate_contours(
+        pred,
+        ref,
+        reference_value_field="dg",
+        reference_value_scale=-0.1,
+    )
+
+    assert result["reference_value_field"] == "dg"
+    assert result["reference_value_scale"] == -0.1
+    assert result["label_f1"] == pytest.approx(1.0)
+
+
+def test_explicit_missing_value_field_is_rejected():
+    pred = _frame([[(0, 0), (100, 0)]], [-35.0])
+    ref = _frame([[(0, 0), (100, 0)]], [-35.0])
+
+    with pytest.raises(ValueError, match="Reference value field 'missing' is missing"):
+        evaluate_contours(pred, ref, reference_value_field="missing")
