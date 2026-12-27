@@ -128,6 +128,34 @@ def test_strong_tier_and_no_draft_on_disagreement(tmp_path,monkeypatch):
     res=av.apply_auto_values(**kwargs(paths));assert res["automatic_value_draft"]["tier_counts"]=={"independent_optical":1}
 
 
+def test_missing_tesseract_is_explicit_and_uses_rapid_only_tier(tmp_path,monkeypatch):
+    paths,_m=fixture(tmp_path);mock_optical(monkeypatch)
+
+    def missing_tesseract(_ctx):
+        raise av.pytesseract.TesseractNotFoundError
+
+    monkeypatch.setattr(av,"tess",missing_tesseract)
+    res=av.apply_auto_values(**kwargs(paths))
+    draft=res["automatic_value_draft"]
+    assert draft["tier_counts"]=={"rapid_draft_095":1}
+    assert draft["independent_tesseract_status_counts"]=={"unavailable":1}
+    assert draft["bridge_records"][0]["independent_tesseract_status"]=="unavailable"
+    assert draft["bridge_records"][0]["status"]=="independent_ocr_unavailable_rapid_only_draft"
+    assert draft["policy"]["unavailability_is_not_independent_confirmation"] is True
+
+
+def test_unexpected_tesseract_errors_still_abort(tmp_path,monkeypatch):
+    paths,_m=fixture(tmp_path);mock_optical(monkeypatch)
+
+    def broken_tesseract(_ctx):
+        raise RuntimeError("OCR process failed")
+
+    monkeypatch.setattr(av,"tess",broken_tesseract)
+    with pytest.raises(RuntimeError,match="OCR process failed"):
+        av.apply_auto_values(**kwargs(paths))
+    assert not paths["output"].exists()
+
+
 def test_source_and_raw_fingerprint_and_approval_veto(tmp_path,monkeypatch):
     paths,m=fixture(tmp_path);mock_optical(monkeypatch)
     bad=kwargs(paths);bad["expected_raw_sha256"]="0"*64

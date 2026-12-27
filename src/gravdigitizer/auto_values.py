@@ -346,6 +346,7 @@ def bridge_records(m,raw,ids,csv_by,native_main,review_lines):
         for p in m.get("gap_ocr_review",{}).get("proposals",[]) if str(p.get("status","")).startswith("conflicting")]
     conflicts=[c for c in conflicts if c is not None]
     local=[]
+    tesseract_unavailable=False
     review_tree=STRtree(review_lines)
     main_ids=list(native_main);main_lines=[native_main[i] for i in main_ids];main_tree=STRtree(main_lines)
     for r in m["semantic_classifications"]:
@@ -357,7 +358,8 @@ def bridge_records(m,raw,ids,csv_by,native_main,review_lines):
             region=m["text_regions"][rid];anchor=region["anchor"]
             rec={"Id":ident,"candidate_index":int(r["candidate_index"]),"region_index":rid,
                  "primary_raw_text":anchor.get("text"),"primary_confidence":anchor.get("confidence"),"primary_source":anchor.get("source"),
-                 "anchor_xy":[anchor["x"],anchor["y"]],"endpoints":[b["start"],b["end"]],"strong_value":None,"draft_value":None}
+                 "anchor_xy":[anchor["x"],anchor["y"]],"endpoints":[b["start"],b["end"]],"strong_value":None,"draft_value":None,
+                 "independent_tesseract_status":"not_attempted"}
             def stop(status,rec=rec):rec["status"]=status;local.append(rec)
             primary=token(anchor.get("text"))
             if not primary or float(anchor.get("confidence",0))<RAPID_MIN or anchor.get("source") not in AUTOMATIC_SOURCES:
@@ -389,7 +391,19 @@ def bridge_records(m,raw,ids,csv_by,native_main,review_lines):
                 stop("raw_csv_report_disagreement");continue
             ctx=context(raw,rec["endpoints"])
             if ctx is None or not ctx["ok"]:stop("raw_gap_arms_or_crossing_ambiguous");continue
-            reads=tess(ctx);rec["independent_tesseract"]=reads
+            if tesseract_unavailable:
+                reads=[]
+                rec["independent_tesseract_status"]="unavailable"
+            else:
+                try:
+                    reads=tess(ctx)
+                except pytesseract.TesseractNotFoundError:
+                    tesseract_unavailable=True
+                    reads=[]
+                    rec["independent_tesseract_status"]="unavailable"
+                else:
+                    rec["independent_tesseract_status"]="available"
+            rec["independent_tesseract"]=reads
             agreed,status=agreement(primary,reads)
             if agreed is None:
                 if status=="independent_ocr_abstain":
@@ -397,6 +411,9 @@ def bridge_records(m,raw,ids,csv_by,native_main,review_lines):
                     rec["alternative_glyph_geometry"]=shapes
                     good=any(g.get("raw_context") and g.get("digits") and g.get("reason") not in {"additional nearby glyph","digit intersects source-arm extent","dash too near source arm/endpoint"} for g in shapes)
                     if good:rec["draft_value"]=v
+                    if rec["independent_tesseract_status"]=="unavailable":
+                        stop("independent_ocr_unavailable_rapid_only_draft" if good else "independent_ocr_unavailable_no_rapid_only_draft")
+                        continue
                 stop(status);continue
             rec["independent_agreement"]=agreed
             sign=detect_with_context(ctx["paper"],ctx["endpoints"],angle=agreed["direction"],margin=12,half=25)
@@ -477,10 +494,11 @@ def apply_auto_values(*,main,report,raw,review,unmasked,values,gap,textmask,outp
             "method":METHOD,"calibration":CONFIG.copy(),"source_bindings":binding,
             "source_paths":{k:str(v) for k,v in paths.items()},"output_fingerprint":fp,
             "raw_identity_basis":"separately supplied exact sha256, filename and native dimensions verified",
-            "policy":{"rapid_min":RAPID_MIN,"independent_tesseract_min":TESS_MIN,"draft_on_independent_abstention_only":True,"no_reference":True,"no_topology_or_gap_fill":True},
+            "policy":{"rapid_min":RAPID_MIN,"independent_tesseract_min":TESS_MIN,"draft_on_independent_ocr_abstention_or_unavailability_only":True,"unavailability_is_not_independent_confirmation":True,"no_reference":True,"no_topology_or_gap_fill":True},
             "tier_counts":dict(collections.Counter(f["tier"] for f in assigned.values())),
+            "independent_tesseract_status_counts":dict(collections.Counter(r.get("independent_tesseract_status","not_attempted") for r in records)),
             "feature_records":list(features.values()),"bridge_records":records,
-            "note":"Confidence is existing RapidOCR score, not calibrated value accuracy. Draft may contain incorrect assignments. Original geometry, review and unmasked layers unchanged; source report/CSV remain original evidence."}
+            "note":"Confidence is existing RapidOCR score, not calibrated value accuracy. Draft may contain incorrect assignments. Tesseract unavailability is recorded and never represented as independent confirmation. Original geometry, review and unmasked layers unchanged; source report/CSV remain original evidence."}
         # Fingerprint binds GeoPackage bytes and file length, not basename.
         with tempfile.TemporaryDirectory(dir=outrep.parent) as rep_tmp:
             tmprep=Path(rep_tmp)/"report.json"
