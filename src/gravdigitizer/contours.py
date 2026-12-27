@@ -17,6 +17,13 @@ from skimage.morphology import skeletonize
 
 
 @dataclass(frozen=True)
+class TextBridge:
+    region_index: int
+    start: tuple[float, float]
+    end: tuple[float, float]
+
+
+@dataclass(frozen=True)
 class PixelContour:
     """Candidate centreline; points are pixel-centre (column, row) coordinates."""
 
@@ -24,6 +31,7 @@ class PixelContour:
     length_px: float
     confidence: float
     closed: bool
+    text_bridges: tuple[TextBridge, ...] = ()
 
 
 def ink_mask(image: np.ndarray, *, color_mode: str = "auto") -> np.ndarray:
@@ -337,7 +345,12 @@ def _tangent(p: np.ndarray, end: int, look: float = 12.0) -> np.ndarray:
 
 
 def _connect_paths(
-    paths: list[np.ndarray], max_gap: float, *, junction_only: bool = False
+    paths: list[np.ndarray],
+    max_gap: float,
+    *,
+    junction_only: bool = False,
+    text_regions: list[tuple[int, np.ndarray, np.ndarray]] | None = None,
+    bridge_records: list[list[TextBridge]] | None = None,
 ) -> tuple[list[np.ndarray], list[float]]:
     """Pair aligned endpoints, then traverse chains and account for bridges."""
     if not paths:
@@ -351,12 +364,26 @@ def _connect_paths(
         and length[i] >= (2 if junction_only else max(5, max_gap * 0.65))
     ]
     if not consider:
+        if bridge_records is not None:
+            bridge_records.extend([[] for _ in paths])
         return paths, [0.0] * len(paths)
     ep = np.asarray([paths[i][-1 if e else 0] for i in consider for e in (0, 1)], float)
     tangents = np.asarray([_tangent(paths[i], e) for i in consider for e in (0, 1)])
     index = [(i, e) for i in consider for e in (0, 1)]
     candidates = []
-    for a, b in cKDTree(ep).query_pairs(max_gap, output_type="ndarray"):
+    region_data = []
+    for rid, box, axis in text_regions or []:
+        lo, hi = box
+        center = (lo + hi) / 2
+        norm = np.array([-axis[1], axis[0]])
+        half = (hi - lo) / 2
+        axial = float(np.abs(axis) @ half)
+        cross = float(np.abs(norm) @ half)
+        region_data.append((rid, center, axis, norm, axial, cross))
+    search_gap = max(
+        [max_gap, *(min(200.0, ax * 3.4) for _, _, _, _, ax, _ in region_data)]
+    )
+    for a, b in cKDTree(ep).query_pairs(search_gap, output_type="ndarray"):
         i, ei = index[a]
         k, ek = index[b]
         if i == k and length[i] < max_gap * 5:
@@ -365,6 +392,41 @@ def _connect_paths(
         opposite = -float(np.dot(u, v))
         delta = ep[b] - ep[a]
         dist = float(np.linalg.norm(delta))
+        region_id = None
+        if not junction_only and dist > 5:
+            midpoint = (ep[a] + ep[b]) / 2
+            direction = delta / dist
+            near_region = False
+            matches = []
+            for rid, center, axis, normal, axial, cross in region_data:
+                offset = midpoint - center
+                if (
+                    abs(float(offset @ axis)) > axial + 2
+                    or abs(float(offset @ normal)) > cross + 2
+                ):
+                    continue
+                near_region = True
+                da, db = (ep[a] - center), (ep[b] - center)
+                pa, pb = float(da @ axis), float(db @ axis)
+                if (
+                    pa * pb < 0
+                    and min(abs(pa), abs(pb)) >= axial * 0.55
+                    and max(abs(pa), abs(pb)) <= axial * 1.8 + 4
+                    and max(abs(float(da @ normal)), abs(float(db @ normal)))
+                    <= max(3.0, cross * 0.8)
+                    and abs(float(direction @ axis)) >= 0.91
+                    and min(float(u @ direction), -float(v @ direction), opposite)
+                    >= 0.9
+                ):
+                    matches.append(rid)
+            if near_region and len(matches) != 1:
+                continue
+            if len(matches) == 1:
+                region_id = matches[0]
+            elif dist > max_gap:
+                continue
+        elif dist > max_gap:
+            continue
         if dist <= 1.5:
             if opposite < (0.45 if junction_only else 0.72):
                 continue
@@ -378,22 +440,40 @@ def _connect_paths(
             if min(align1, align2, opposite) < 0.84:
                 continue
             score = (
-                dist / max(max_gap, 1) + (2 - align1 - align2) * 4 + (1 - opposite) * 2
+                dist / max(search_gap if region_id is not None else max_gap, 1)
+                + (2 - align1 - align2) * 4
+                + (1 - opposite) * 2
             )
         score += 0.5 / (1 + min(length[i], length[k]) / 15)
-        candidates.append((score, i, ei, k, ek, dist))
+        candidates.append((score, i, ei, k, ek, dist, region_id))
+    # Do not silently choose a contour when two plausible paths bracket the
+    # same text region. Keep fragmented paths for review in that case.
+    region_counts = {}
+    for item in candidates:
+        rid = item[-1]
+        if rid is not None:
+            region_counts[rid] = region_counts.get(rid, 0) + 1
+    candidates = [
+        item for item in candidates if item[-1] is None or region_counts[item[-1]] == 1
+    ]
     link = {}
     occupied = None if junction_only else cKDTree(np.concatenate(paths))
     accepted = set()
-    for _, i, ei, k, ek, dist in sorted(candidates):
+    for _, i, ei, k, ek, dist, region_id in sorted(candidates, key=lambda a: a[:6]):
         if (i, ei) in link or (k, ek) in link:
             continue
-        if occupied is not None and dist > 5:
+        if occupied is not None and dist > 1.5:
             start = paths[i][-1 if ei else 0]
             finish = paths[k][-1 if ek else 0]
-            weights = np.linspace(2.5 / dist, 1 - 2.5 / dist, max(2, int(dist)))
+            # Test the *entire* bridge interior, including four-pixel gaps.
+            # Excluding a short end margin avoids treating either intended
+            # endpoint as an obstacle.
+            margin = min(1.25, dist / 2)
+            weights = np.linspace(
+                margin / dist, 1 - margin / dist, max(2, int(dist * 2))
+            )
             bridge = start[None, :] + weights[:, None] * (finish - start)[None, :]
-            if np.any(occupied.query(bridge)[0] < 1.05):
+            if np.any(occupied.query(bridge)[0] < min(0.95, margin * 0.85)):
                 continue
             # Integer-grid occupancy keeps crossing checks linear even on dense
             # overview sheets with thousands of proposed bridges.
@@ -405,8 +485,8 @@ def _connect_paths(
             ):
                 continue
             accepted.update(pixels)
-        link[i, ei] = (k, ek, dist)
-        link[k, ek] = (i, ei, dist)
+        link[i, ei] = (k, ek, dist, region_id)
+        link[k, ek] = (i, ei, dist, region_id)
     visited = set()
     result = []
     debt = []
@@ -414,6 +494,7 @@ def _connect_paths(
     def start_walk(i, end):
         parts = []
         gap = 0.0
+        records = []
         first = (i, end)
         while i not in visited:
             visited.add(i)
@@ -425,8 +506,16 @@ def _connect_paths(
             t = link.get((i, 1 - end))
             if t is None:
                 break
-            k, ek, d = t
+            k, ek, d, region_id = t
             gap += d
+            if region_id is not None:
+                records.append(
+                    TextBridge(
+                        region_id,
+                        tuple(map(float, paths[i][-1 if not end else 0])),
+                        tuple(map(float, paths[k][-1 if ek else 0])),
+                    )
+                )
             if (k, ek) == first:
                 if not np.array_equal(parts[-1][-1], parts[0][0]):
                     parts.append(parts[0][0:1])
@@ -435,6 +524,8 @@ def _connect_paths(
         if parts:
             result.append(np.vstack(parts))
             debt.append(gap)
+            if bridge_records is not None:
+                bridge_records.append(records)
 
     for i in range(len(paths)):
         if i in visited:
@@ -460,6 +551,8 @@ def extract_contours(
     max_gap_px: float | None = None,
     simplify_px: float = 0.8,
     max_working_pixels: int = 24000000,
+    text_mask: np.ndarray | None = None,
+    text_regions: list | None = None,
 ) -> list[PixelContour]:
     """Extract pixel-centre candidates.
 
@@ -482,12 +575,18 @@ def extract_contours(
     if ar.ndim not in (2, 3) or not ar.size:
         raise ValueError("invalid image")
     h, w = ar.shape[:2]
+    if text_mask is not None:
+        text_mask = np.asarray(text_mask, dtype=bool)
+        if text_mask.shape != (h, w):
+            raise ValueError("text_mask must match original raster dimensions")
     origin = np.zeros(2, dtype=np.float32)
     if roi is not None:
         x0, y0, x1, y1 = map(int, roi)
         if not (0 <= x0 < x1 <= w and 0 <= y0 < y1 <= h):
             raise ValueError("roi must lie within image (x0,y0,x1,y1)")
         ar = ar[y0:y1, x0:x1]
+        if text_mask is not None:
+            text_mask = text_mask[y0:y1, x0:x1]
         origin[:] = [x0, y0]
     native_h, native_w = ar.shape[:2]
     scale = min(1.0, sqrt(max_working_pixels / (native_h * native_w)))
@@ -508,6 +607,22 @@ def extract_contours(
     sx = ar.shape[1] / native_w
     sy = ar.shape[0] / native_h
     mask = ink_mask(ar, color_mode=color_mode)
+    if text_mask is not None:
+        if text_mask.shape != mask.shape:
+            text_mask = cv2.resize(
+                text_mask.astype(np.uint8),
+                (mask.shape[1], mask.shape[0]),
+                interpolation=cv2.INTER_NEAREST,
+            ).astype(bool)
+        mask &= ~text_mask
+    regions = []
+    for idx, region in enumerate(text_regions or []):
+        box = (
+            np.array(region.bbox, dtype=float).reshape(2, 2) - origin + 0.5
+        ) * np.array([sx, sy]) - 0.5
+        axis = np.asarray(region.axis, dtype=float) * np.array([sx, sy])
+        axis /= max(float(np.linalg.norm(axis)), 1e-8)
+        regions.append((idx, box, axis))
     h, w = mask.shape
     frame = None
     if roi is None and auto_frame:
@@ -539,12 +654,16 @@ def extract_contours(
     )
     minlen = min_length_px * scale
     paths = [p for p in paths if _length(p) >= min(minlen / 2, max(5, gap * 0.65))]
+    records: list[list[TextBridge]] = []
     if gap > 0:
-        paths, debts = _connect_paths(paths, gap)
+        paths, debts = _connect_paths(
+            paths, gap, text_regions=regions, bridge_records=records
+        )
     else:
         debts = [0.0] * len(paths)
+        records = [[] for _ in paths]
     result = []
-    for p, debt in zip(paths, debts):
+    for p, debt, bridges in zip(paths, debts, records, strict=True):
         length = _length(p)
         if length < minlen:
             continue
@@ -608,7 +727,17 @@ def extract_contours(
         conf = float(np.clip(score, 0.05, 0.94))
         q = (q.astype(np.float32) + 0.5) / np.array([sx, sy], np.float32) - 0.5 + origin
         native_length = _length(p / np.array([sx, sy], np.float32))
-        result.append(PixelContour(q, native_length, conf, closed))
+
+        def native_point(point):
+            return tuple(
+                map(float, (np.array(point) + 0.5) / np.array([sx, sy]) - 0.5 + origin)
+            )
+
+        native_bridges = tuple(
+            TextBridge(b.region_index, native_point(b.start), native_point(b.end))
+            for b in bridges
+        )
+        result.append(PixelContour(q, native_length, conf, closed, native_bridges))
     result.sort(
         key=lambda c: (-c.length_px, float(c.points[0, 1]), float(c.points[0, 0]))
     )

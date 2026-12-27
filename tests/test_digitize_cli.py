@@ -1009,3 +1009,508 @@ def test_clip_frame_cli_preserves_input_and_reports_mapping(tmp_path):
     ]
     assert main(same) == 2
     assert source.read_bytes() == original
+
+
+def test_gravity_review_partitions_candidates_and_preserves_nulls(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from gravdigitizer import contours, semantic
+    from gravdigitizer.contours import PixelContour
+
+    src = tmp_path / "map.tif"
+    _image(src)
+    lines = [
+        PixelContour(np.array([[20, 50], [40, 55], [80, 60]]), 60.0, 0.9, False),
+        PixelContour(np.array([[10, 90], [40, 95], [80, 99]]), 70.0, 0.8, False),
+        PixelContour(np.array([[15, 20], [40, 25], [85, 30]]), 70.0, 0.5, False),
+    ]
+    monkeypatch.setattr(contours, "extract_contours", lambda *args, **kwargs: lines)
+    monkeypatch.setattr(
+        semantic,
+        "classify_contours",
+        lambda *args, **kwargs: [
+            SimpleNamespace(
+                class_name="gravity_candidate", confidence=0.9, reason=("supported",)
+            ),
+            SimpleNamespace(class_name="other_line", confidence=0.8, reason=("other",)),
+            SimpleNamespace(
+                class_name="gravity_candidate",
+                confidence=0.8,
+                reason=("low tracing confidence",),
+            ),
+        ],
+    )
+    output = tmp_path / "selected.shp"
+    assert (
+        main(
+            [
+                "digitize",
+                str(src),
+                "--output",
+                str(output),
+                "--gravity-review",
+                "--min-contour-confidence",
+                ".7",
+                "--no-ocr",
+                "--preview",
+            ]
+        )
+        == 0
+    )
+    report = _summary(output)
+    review = output.with_suffix(".review.shp")
+    assert report["contour_count"] == 1 and report["review_contour_count"] == 2
+    assert report["gravity_review"] and report["text_removal_requested"] is False
+    assert [(x["layer"], x["Id"]) for x in report["semantic_classifications"]] == [
+        ("main", 1),
+        ("review", 1),
+        ("review", 2),
+    ]
+    assert len(gpd.read_file(output)) == 1 and len(gpd.read_file(review)) == 2
+    assert gpd.read_file(review).Z_mGal.isna().all()
+    assert report["hachure_inferred_count"] == 0
+    assert output.with_suffix(".preview.png").is_file()
+    assert (
+        report["semantic_classifications"][0]["final_label_assignment"]["value"] is None
+    )
+    assert (
+        main(["digitize", str(src), "--output", str(output), "--no-ocr", "--overwrite"])
+        == 1
+    )
+    assert (
+        len(gpd.read_file(review)) == 2
+    )  # stale review layer cannot masquerade as baseline
+
+
+def test_gravity_review_options_require_explicit_mode_and_step(tmp_path):
+    src = tmp_path / "map.tif"
+    _image(src)
+    base = ["digitize", str(src), "--output", str(tmp_path / "out.shp")]
+    assert main([*base, "--remove-label-text"]) == 2
+    assert main([*base, "--gravity-review", "--gravity-threshold", "2"]) == 2
+    assert main([*base, "--gravity-review", "--hachure-convention", "decrease"]) == 2
+    assert main([*base, "--label-step", ".5", "--hachure-convention", "decrease"]) == 2
+
+
+def test_gravity_text_mask_and_bridge_actual_tracing(tmp_path, monkeypatch):
+    import cv2
+
+    from gravdigitizer import labels
+    from gravdigitizer.labels import LabelAnchor
+
+    raw = np.full((220, 320), 255, np.uint8)
+    cv2.putText(raw, "385", (118, 120), cv2.FONT_HERSHEY_SIMPLEX, 1, 0, 2)
+    cv2.line(raw, (5, 107), (110, 107), 0, 2)
+    cv2.line(raw, (185, 107), (315, 107), 0, 2)
+    cv2.ellipse(raw, (160, 167), (70, 30), 0, 0, 360, 0, 2)
+    source = tmp_path / "map.tif"
+    with rasterio.open(
+        source,
+        "w",
+        driver="GTiff",
+        width=320,
+        height=220,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:32650",
+        transform=from_origin(500000, 7000000, 10, 10),
+    ) as dst:
+        dst.write(raw, 1)
+    monkeypatch.setattr(
+        labels,
+        "detect_label_anchors",
+        lambda *args, **kwargs: [
+            LabelAnchor(147, 109, 38.5, 0.99, "ocr_unsigned", "385")
+        ],
+    )
+    output = tmp_path / "out.gpkg"
+    assert (
+        main(
+            [
+                "digitize",
+                str(source),
+                "--output",
+                str(output),
+                "--gravity-review",
+                "--remove-label-text",
+                "--no-auto-frame",
+                "--keep-grid",
+                "--max-gap-px",
+                "8",
+                "--export-anchors",
+                "--label-range",
+                "-50",
+                "-20",
+                "--label-step",
+                ".5",
+            ]
+        )
+        == 0
+    )
+    report = _summary(output)
+    assert report["text_mask_removed_pixels"] > 0
+    assert len(report["text_regions"]) == 1
+    assert any(row["text_bridges"] for row in report["semantic_classifications"])
+    assert report["labeled_count"] == 0
+    mask = np.array(Image.open(output.with_suffix(".textmask.png")))
+    from gravdigitizer.georef import load_raster
+
+    working = load_raster(source).image
+    assert np.all(working[mask > 0] < 255)
+    assert not mask[:, :115].any() and not mask[:, 183:].any()
+    assert len(gpd.read_file(output)) > 0  # curved, solid ellipse is supported
+    assert gpd.read_file(output).Z_mGal.isna().all()
+    assert gpd.read_file(output.with_suffix(".review.gpkg")).Z_mGal.isna().all()
+
+
+def test_false_numeric_ocr_of_small_contour_loops_cannot_erase_them(
+    tmp_path, monkeypatch
+):
+    import cv2
+
+    from gravdigitizer import labels
+    from gravdigitizer.labels import LabelAnchor
+
+    raw = np.full((220, 320), 255, np.uint8)
+    for x in (125, 147, 169):
+        cv2.circle(raw, (x, 110), 8, 0, 2)
+    source = tmp_path / "map.tif"
+    with rasterio.open(
+        source,
+        "w",
+        driver="GTiff",
+        width=320,
+        height=220,
+        count=1,
+        dtype="uint8",
+        crs="EPSG:32650",
+        transform=from_origin(500000, 7000000, 10, 10),
+    ) as dst:
+        dst.write(raw, 1)
+    monkeypatch.setattr(
+        labels,
+        "detect_label_anchors",
+        lambda *args, **kwargs: [
+            LabelAnchor(147, 110, 0, 0.99, "rapid_ocr_unsigned", "000")
+        ],
+    )
+    output = tmp_path / "out.gpkg"
+    assert (
+        main(
+            [
+                "digitize",
+                str(source),
+                "--output",
+                str(output),
+                "--gravity-review",
+                "--remove-label-text",
+                "--no-auto-frame",
+                "--keep-grid",
+                "--min-length",
+                "15",
+                "--max-gap-px",
+                "4",
+            ]
+        )
+        == 0
+    )
+    report = _summary(output)
+    assert report["text_mask_removed_pixels"] == 0
+    assert report["unmasked_candidate_count"] == 3
+    assert report["candidate_count"] == 3
+    assert len(gpd.read_file(output.with_suffix(".unmasked.gpkg"))) == 3
+    assert (
+        len(gpd.read_file(output))
+        + len(gpd.read_file(output.with_suffix(".review.gpkg")))
+        == 3
+    )
+    assert not np.array(Image.open(output.with_suffix(".textmask.png"))).any()
+
+
+def test_signed_ocr_bridge_and_rapid_review_value_on_same_geometry(
+    tmp_path, monkeypatch
+):
+    import cv2
+
+    from gravdigitizer import labels, rapid_ocr
+    from gravdigitizer.labels import LabelAnchor
+
+    raw = np.full((420, 640), 255, np.uint8)
+    cv2.polylines(
+        raw,
+        [np.array([(20, 140), (100, 150), (180, 190), (216, 204), (257, 204)])],
+        False,
+        0,
+        3,
+    )
+    cv2.polylines(
+        raw,
+        [np.array([(352, 204), (389, 204), (440, 181), (520, 150), (620, 140)])],
+        False,
+        0,
+        3,
+    )
+    cv2.putText(
+        raw, "-385", (267, 214), cv2.FONT_HERSHEY_SIMPLEX, 1.05, 0, 2, cv2.LINE_8
+    )
+    cv2.polylines(
+        raw,
+        [np.array([(20, 310), (150, 290), (300, 270), (450, 290), (620, 310)])],
+        False,
+        0,
+        3,
+    )
+    source = tmp_path / "map.png"
+    Image.fromarray(np.where(raw < 128, 0, 255).astype(np.uint8)).save(source)
+    monkeypatch.setattr(
+        labels,
+        "detect_label_anchors",
+        lambda *args, **kwargs: [LabelAnchor(304, 203.5, -38.5, 0.90, "ocr", "-385")],
+    )
+    monkeypatch.setattr(
+        rapid_ocr,
+        "detect_rapid_review_anchors",
+        lambda *args, **kwargs: [
+            LabelAnchor(304, 203.5, -38.5, 0.90, "rapid_ocr_review", "-385")
+        ],
+    )
+    flags = [
+        "--allow-pixel",
+        "--no-auto-frame",
+        "--keep-grid",
+        "--gravity-review",
+        "--remove-label-text",
+        "--label-range",
+        "-50",
+        "50",
+        "--label-step",
+        ".5",
+        "--implicit-decimal-places",
+        "1",
+    ]
+    signed = tmp_path / "signed.gpkg"
+    assert main(["digitize", str(source), "--output", str(signed), *flags]) == 0
+    report = _summary(signed)
+    assert report["labeled_count"] == 1 and report["text_mask_removed_pixels"] > 0
+    frame = gpd.read_file(signed)
+    assert -38.5 in frame.Z_mGal.tolist() and frame.Z_mGal.isna().sum() == 1
+    assert any(
+        row["direct_label_evidence"]["reason"] == "confirmed restored text gap"
+        for row in report["semantic_classifications"]
+    )
+    rapid = tmp_path / "rapid.gpkg"
+    assert (
+        main(
+            [
+                "digitize",
+                str(source),
+                "--output",
+                str(rapid),
+                "--ocr-engine",
+                "rapid",
+                *flags,
+            ]
+        )
+        == 0
+    )
+    review = _summary(rapid)
+    assert review["labeled_count"] == 0 and review["text_mask_removed_pixels"] > 0
+    assert gpd.read_file(rapid).Z_mGal.isna().all()
+    assert review["provisional_bridge_label_count"] == 1
+    assert any(
+        row["provisional_label_evidence"] for row in review["semantic_classifications"]
+    )
+    import csv
+
+    with rapid.with_suffix(".values_review.csv").open(
+        encoding="utf-8-sig", newline=""
+    ) as stream:
+        rows = list(csv.DictReader(stream))
+    proposed = [row for row in rows if row["candidate_value"]]
+    assert len(proposed) == 1
+    assert proposed[0]["candidate_value"] == "-38.5"
+    assert proposed[0]["sign_state"] == "ocr_explicit_sign"
+    assert proposed[0]["candidate_review_only"] == "True"
+    assert proposed[0]["raw_text"] == "-385"
+    assert proposed[0]["layer"] == "main"
+    assert all(not row["Z_mGal"] for row in rows)
+    with signed.with_suffix(".values_review.csv").open(
+        encoding="utf-8-sig", newline=""
+    ) as stream:
+        signed_rows = list(csv.DictReader(stream))
+    assert (
+        sum(
+            row["Z_mGal"] == "-38.5" and row["Z_method"] == "ocr" for row in signed_rows
+        )
+        == 1
+    )
+    assert not any(row["candidate_value"] for row in signed_rows)
+
+
+def test_provisional_hachure_suggestion_csv_remains_null_z(tmp_path, monkeypatch):
+    import csv
+    from types import SimpleNamespace
+
+    from gravdigitizer import contours, hachures, semantic, textmask
+    from gravdigitizer.contours import PixelContour
+    from gravdigitizer.hachures import HachureEvidence
+
+    theta = np.linspace(0, 2 * np.pi, 181)
+    lines = [
+        PixelContour(
+            np.round(np.c_[np.cos(theta) * r, np.sin(theta) * r] + [80, 70]),
+            2 * np.pi * r,
+            0.95,
+            True,
+        )
+        for r in (55, 20)
+    ]
+    monkeypatch.setattr(contours, "extract_contours", lambda *args, **kwargs: lines)
+    monkeypatch.setattr(
+        semantic,
+        "classify_contours",
+        lambda *args, **kwargs: [
+            SimpleNamespace(
+                class_name="gravity_candidate", confidence=0.95, reason=("test",)
+            )
+            for _ in lines
+        ],
+    )
+    monkeypatch.setattr(
+        hachures,
+        "detect_hachures",
+        lambda *args, **kwargs: {
+            i: HachureEvidence("inward", 0.95, (), "test") for i in range(2)
+        },
+    )
+    reading = {
+        "value": -38.5,
+        "magnitude": 38.5,
+        "confidence": 0.95,
+        "source": "rapid_ocr_review",
+        "sign_state": "ocr_explicit_sign",
+        "text": "-385",
+        "region_index": 0,
+        "review_only": True,
+    }
+    monkeypatch.setattr(
+        textmask,
+        "provisional_bridge_labels",
+        lambda *args, **kwargs: [{**reading, "readings": [reading]}, None],
+    )
+    source = tmp_path / "map.tif"
+    _image(source)
+    output = tmp_path / "review.gpkg"
+    assert (
+        main(
+            [
+                "digitize",
+                str(source),
+                "--output",
+                str(output),
+                "--gravity-review",
+                "--no-ocr",
+                "--label-step",
+                ".5",
+                "--hachure-convention",
+                "decrease",
+                "--hachure-tick-px",
+                "5",
+                "20",
+                "--hachure-corridor-px",
+                "3",
+            ]
+        )
+        == 0
+    )
+    report = _summary(output)
+    assert (
+        report["hachure_review_suggestion_count"] == 1
+        and report["hachure_inferred_count"] == 0
+    )
+    assert report["hachure_detection_parameters"]["min_tick_px"] == 5
+    assert gpd.read_file(output).Z_mGal.isna().all()
+    with output.with_suffix(".values_review.csv").open(
+        encoding="utf-8-sig", newline=""
+    ) as stream:
+        rows = list(csv.DictReader(stream))
+    suggestion = next(
+        row for row in rows if row["candidate_source"] == "hachure_review_suggestion"
+    )
+    assert suggestion["candidate_value"] == "-39.0"
+    assert suggestion["candidate_review_only"] == "True" and not suggestion["Z_mGal"]
+    assert suggestion["hachure_parent_index"] == "0"
+
+
+def test_rejected_descendant_direct_evidence_blocks_hachure_assignment(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from gravdigitizer import contours, hachures, semantic, textmask
+    from gravdigitizer.contours import PixelContour
+    from gravdigitizer.hachures import HachureEvidence
+    from gravdigitizer.labels import LabelAssignment
+
+    theta = np.linspace(0, 2 * np.pi, 181)
+    lines = [
+        PixelContour(
+            np.round(np.c_[np.cos(theta) * r, np.sin(theta) * r] + [80, 70]),
+            2 * np.pi * r,
+            0.95,
+            True,
+        )
+        for r in (55, 35, 15)
+    ]
+    monkeypatch.setattr(contours, "extract_contours", lambda *args, **kwargs: lines)
+    monkeypatch.setattr(
+        semantic,
+        "classify_contours",
+        lambda *args, **kwargs: [
+            SimpleNamespace(class_name=class_name, confidence=0.9, reason=("test",))
+            for class_name in ("gravity_candidate", "gravity_candidate", "ambiguous")
+        ],
+    )
+    monkeypatch.setattr(
+        hachures,
+        "detect_hachures",
+        lambda *args, **kwargs: {
+            i: HachureEvidence("inward", 0.95, (), "test") for i in range(3)
+        },
+    )
+    monkeypatch.setattr(
+        textmask,
+        "assign_label_regions",
+        lambda *args, **kwargs: [
+            LabelAssignment(-38.5, 1.0, "manual", "anchor"),
+            LabelAssignment(None, 0, "unassigned", "no confirmed label bridge"),
+            LabelAssignment(-35.0, 1.0, "manual", "conflicting reviewed descendant"),
+        ],
+    )
+    src = tmp_path / "map.tif"
+    _image(src)
+    out = tmp_path / "out.gpkg"
+    assert (
+        main(
+            [
+                "digitize",
+                str(src),
+                "--output",
+                str(out),
+                "--gravity-review",
+                "--no-ocr",
+                "--label-step",
+                ".5",
+                "--hachure-convention",
+                "decrease",
+            ]
+        )
+        == 0
+    )
+    report = _summary(out)
+    assert report["hachure_inferred_count"] == 0
+    frame = gpd.read_file(out)
+    assert frame.Z_mGal.iloc[0] == -38.5 and np.isnan(frame.Z_mGal.iloc[1])
+    assert gpd.read_file(out.with_suffix(".review.gpkg")).Z_mGal.isna().all()

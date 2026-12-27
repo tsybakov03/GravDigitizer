@@ -139,3 +139,52 @@ def test_light_ink_and_rgb_matches_gray():
     im[30, 10:90] = 255
     assert np.array_equal(ink_mask(im), ink_mask(im, color_mode="light"))
     assert np.array_equal(ink_mask(im), ink_mask(np.repeat(im[..., None], 3, axis=-1)))
+
+
+def test_text_bridge_tracks_region_and_original_coordinates():
+    from types import SimpleNamespace
+
+    import cv2
+
+    from gravdigitizer.contours import extract_contours
+
+    image = np.full((120, 200), 255, np.uint8)
+    cv2.line(image, (10, 60), (70, 60), 0, 2)
+    cv2.line(image, (122, 60), (190, 60), 0, 2)
+    cv2.putText(image, "350", (76, 64), cv2.FONT_HERSHEY_SIMPLEX, 0.55, 0, 1)
+    text = np.zeros_like(image, dtype=bool)
+    text[45:70, 74:118] = True
+    region = SimpleNamespace(bbox=(74, 45, 118, 70), axis=(1.0, 0.0))
+    contours = extract_contours(
+        image,
+        roi=(4, 5, 195, 115),
+        min_length_px=15,
+        auto_frame=False,
+        max_gap_px=8,
+        text_mask=text,
+        text_regions=[region],
+    )
+    bridges = [b for c in contours for b in c.text_bridges]
+    assert len(bridges) == 1
+    b = bridges[0]
+    assert b.region_index == 0
+    assert min(b.start[0], b.end[0]) < 73
+    assert max(b.start[0], b.end[0]) > 120
+    assert abs(b.start[1] - 60) < 3 and abs(b.end[1] - 60) < 3
+
+
+def test_short_gap_reconnection_never_crosses_existing_line():
+    import numpy as np
+
+    from gravdigitizer.contours import _connect_paths
+
+    # Endpoints at (8,10) and (12,10) admit a perfectly aligned four-pixel gap.
+    # A separate vertical stroke occupies (10,10) and must block the bridge.
+    paths = [
+        np.array([[x, 10] for x in range(9)], dtype=np.float32),
+        np.array([[x, 10] for x in range(12, 21)], dtype=np.float32),
+        np.array([[10, y] for y in range(21)], dtype=np.float32),
+    ]
+    linked, debts = _connect_paths(paths, 5)
+    assert len(linked) == 3
+    assert sum(debts) == 0

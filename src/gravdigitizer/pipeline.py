@@ -6,7 +6,7 @@ import csv
 import json
 import math
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +28,12 @@ class DigitizeOptions:
     remove_grid: bool = True
     max_gap_px: float | None = None
     simplify_px: float = 0.8
+    gravity_review: bool = False
+    gravity_threshold: float = 0.65
+    remove_label_text: bool = False
+    hachure_convention: str | None = None
+    hachure_tick_px: tuple[float, float] = (4.0, 22.0)
+    hachure_corridor_px: float = 3.0
     max_dimension: int | None = 5000
     labels_file: Path | None = None
     use_ocr: bool = True
@@ -104,8 +110,32 @@ def _check_output(path, options):
     if path.is_dir():
         raise ValueError(f"Output is a directory: {path}")
     paths = [path]
+    review = path.with_suffix(f".review{path.suffix}")
+    mask = path.with_suffix(".textmask.png")
+    unmasked = path.with_suffix(f".unmasked{path.suffix}")
+    value_review = path.with_suffix(".values_review.csv")
+    if not options.gravity_review and (review.exists() or value_review.exists()):
+        raise ValueError(
+            "Existing semantic review layer shares this basename; choose a different output for baseline mode"
+        )
+    if not options.remove_label_text and (mask.exists() or unmasked.exists()):
+        raise ValueError(
+            "Existing text mask shares this basename; choose a different output when disabling text removal"
+        )
     if path.suffix.lower() == ".shp":
         paths += [path.with_suffix(ext) for ext in (".dbf", ".shx", ".prj", ".cpg")]
+    if options.gravity_review:
+        paths.extend((review, value_review))
+        if review.suffix.lower() == ".shp":
+            paths += [
+                review.with_suffix(ext) for ext in (".dbf", ".shx", ".prj", ".cpg")
+            ]
+    if options.remove_label_text:
+        paths.extend((mask, unmasked))
+        if unmasked.suffix.lower() == ".shp":
+            paths.extend(
+                unmasked.with_suffix(ext) for ext in (".dbf", ".shx", ".prj", ".cpg")
+            )
     if options.preview:
         paths.append(path.with_suffix(".preview.png"))
     if options.export_anchors:
@@ -117,18 +147,28 @@ def _check_output(path, options):
             )
 
 
-def _preview(path, image, contours, assignments, anchors):
+def _preview(path, image, contours, assignments, anchors, review_contours=()):
     from PIL import Image, ImageDraw
 
     canvas = Image.fromarray(np.asarray(image, dtype=np.uint8)).convert("RGB")
     draw = ImageDraw.Draw(canvas)
     width = max(2, round(max(canvas.size) / 1400))
+    for contour in review_contours:
+        points = [(float(x), float(y)) for x, y in contour.points]
+        if len(points) > 1:
+            draw.line(points, fill="#b494c6", width=width)
     for contour, assignment in zip(contours, assignments, strict=True):
         points = [(float(x), float(y)) for x, y in contour.points]
         if len(points) > 1:
             draw.line(
                 points,
-                fill="#00b642" if assignment.value is not None else "#f35400",
+                fill=(
+                    "#00a4c7"
+                    if assignment.source == "hachure_inferred"
+                    else "#00b642"
+                    if assignment.value is not None
+                    else "#f35400"
+                ),
                 width=width,
             )
     for a in anchors:
@@ -155,6 +195,7 @@ def digitize_raster(
     from gravdigitizer.export import ContourFeature, export_contours
     from gravdigitizer.georef import load_raster
     from gravdigitizer.labels import (
+        LabelAssignment,
         assign_labels,
         detect_label_anchors,
         load_label_anchors,
@@ -162,19 +203,88 @@ def digitize_raster(
 
     input_path, output_path = Path(input_path), Path(output_path)
     options = options or DigitizeOptions()
+    if not 0.5 <= options.gravity_threshold <= 0.95:
+        raise ValueError(
+            "Gravity classification threshold must be between 0.5 and 0.95"
+        )
+    if options.remove_label_text and not options.gravity_review:
+        raise ValueError("Text removal requires gravity review mode")
+    hmin, hmax = options.hachure_tick_px
+    if (
+        not all(math.isfinite(v) for v in (hmin, hmax, options.hachure_corridor_px))
+        or not 0 < options.hachure_corridor_px < hmin < hmax
+    ):
+        raise ValueError("Hachure distances require 0 < corridor < min tick < max tick")
+    if options.hachure_convention not in {None, "decrease", "increase"}:
+        raise ValueError("Invalid hachure convention")
+    if options.hachure_convention is not None and (
+        not options.gravity_review
+        or options.label_step is None
+        or not math.isfinite(options.label_step)
+        or options.label_step <= 0
+    ):
+        raise ValueError(
+            "Hachure inference requires gravity review and verified positive label step"
+        )
     if not input_path.is_file():
         raise FileNotFoundError(f"Input raster does not exist: {input_path}")
     _check_output(output_path, options)
     if output_path.suffix.lower() == ".shp" and output_path.parent.is_dir():
         from gravdigitizer.georef import discover_rasters
 
+        stems = {output_path.stem.casefold()}
+        if options.gravity_review:
+            stems.add(
+                output_path.with_suffix(f".review{output_path.suffix}").stem.casefold()
+            )
+        if options.remove_label_text:
+            stems.add(
+                output_path.with_suffix(
+                    f".unmasked{output_path.suffix}"
+                ).stem.casefold()
+            )
         if any(
-            p.stem.casefold() == output_path.stem.casefold()
-            for p in discover_rasters(output_path.parent)
+            p.stem.casefold() in stems for p in discover_rasters(output_path.parent)
         ):
             raise ValueError(
                 "Shapefile basename collides with an input raster and could overwrite its CRS/world sidecars; use a different output basename or directory."
             )
+    # Even explicit overwrite is for generated products, not source maps,
+    # control files, or reviewed anchor inputs.
+    generated = [output_path]
+    if options.gravity_review:
+        generated.extend(
+            (
+                output_path.with_suffix(f".review{output_path.suffix}"),
+                output_path.with_suffix(".values_review.csv"),
+            )
+        )
+    if options.remove_label_text:
+        generated.extend(
+            (
+                output_path.with_suffix(".textmask.png"),
+                output_path.with_suffix(f".unmasked{output_path.suffix}"),
+            )
+        )
+    if options.preview:
+        generated.append(output_path.with_suffix(".preview.png"))
+    if options.export_anchors:
+        generated.append(output_path.with_suffix(".anchors.csv"))
+    protected = {
+        p.resolve()
+        for p in (
+            input_path,
+            options.gcps_source,
+            options.world_file,
+            options.labels_file,
+            options.register_reference,
+        )
+        if p is not None
+    }
+    if any(p.resolve() in protected for p in generated):
+        raise ValueError(
+            "An output would overwrite a source raster, control file or reviewed anchors"
+        )
     raster = load_raster(
         input_path,
         gcps=options.gcps,
@@ -325,26 +435,33 @@ def digitize_raster(
             raise ValueError(
                 f"ROI must be inside working image {raster.width}x{raster.height}"
             )
-    candidates = extract_contours(
-        raster.image,
-        min_length_px=options.min_length_px,
-        color_mode=options.color_mode,
-        roi=options.roi,
-        auto_frame=options.auto_frame,
-        remove_grid=options.remove_grid,
-        max_gap_px=options.max_gap_px,
-        simplify_px=options.simplify_px,
-    )
+
+    def trace(**extra):
+        return extract_contours(
+            raster.image,
+            min_length_px=options.min_length_px,
+            color_mode=options.color_mode,
+            roi=options.roi,
+            auto_frame=options.auto_frame,
+            remove_grid=options.remove_grid,
+            max_gap_px=options.max_gap_px,
+            simplify_px=options.simplify_px,
+            **extra,
+        )
+
+    # Keep baseline timing and behavior: only OCR if actual candidates exist.
+    candidates = [] if options.gravity_review else trace()
     contours = [
         c
         for c in candidates
         if len(c.points) >= 2 and float(c.confidence) >= options.min_contour_confidence
     ]
-    report.update(
-        candidate_count=len(candidates),
-        contour_count=len(contours),
-        filtered_count=len(candidates) - len(contours),
+    report["gravity_review"] = options.gravity_review
+    report["gravity_threshold"] = (
+        options.gravity_threshold if options.gravity_review else None
     )
+    report["text_removal_requested"] = options.remove_label_text
+    report["hachure_convention"] = options.hachure_convention
     report["label_convention"] = {
         "units": "mGal",
         "ocr_engine": options.ocr_engine,
@@ -376,7 +493,7 @@ def digitize_raster(
         report["label_detection"] = "manual"
         report["label_detection_engine"] = "manual"
         anchors_ready = True
-    elif options.use_ocr and contours:
+    elif options.use_ocr and (contours or options.gravity_review):
         try:
             if options.ocr_engine == "rapid":
                 from gravdigitizer.rapid_ocr import detect_rapid_review_anchors
@@ -428,24 +545,371 @@ def digitize_raster(
             report["warnings"].append(str(error))
     else:
         report["label_detection"] = "disabled" if not options.use_ocr else "no_contours"
-    assignments = assign_labels(
-        [c.points for c in contours],
-        [
-            a
-            for a in anchors
-            if a.source
-            not in {"ocr_unsigned", "rapid_ocr_unsigned", "rapid_ocr_review"}
-            and (
-                options.labels_file is not None
-                or a.confidence >= options.ocr_confidence
+    review_contours = []
+    review_rows = []
+    accepted_indices = []
+    active_mask = None
+    active_regions = []
+    unmasked_contours = None
+    if options.gravity_review:
+        from gravdigitizer.semantic import classify_contours
+
+        def region_record(region):
+            return {
+                "anchor": {
+                    "x": region.anchor.x,
+                    "y": region.anchor.y,
+                    "text": region.anchor.text,
+                    "source": region.anchor.source,
+                    "confidence": region.anchor.confidence,
+                },
+                "bbox": list(region.bbox),
+                "axis": list(region.axis),
+                "glyph_count": int(region.glyph_count),
+                "removed_pixels": int(region.removed_pixels),
+            }
+
+        def uniquely_bridged(paths, region_count):
+            claims = [set() for _ in range(region_count)]
+            for i, candidate in enumerate(paths):
+                for bridge in getattr(candidate, "text_bridges", ()):
+                    if not 0 <= bridge.region_index < region_count:
+                        raise RuntimeError("Invalid text bridge region index")
+                    claims[bridge.region_index].add(i)
+            return [i for i, claim in enumerate(claims) if len(claim) == 1]
+
+        if options.remove_label_text:
+            from gravdigitizer.textmask import build_label_text_mask
+
+            # An OCR proposal alone cannot erase isolated real contour loops.
+            # Always retain untouched candidate geometry, including removed or
+            # altered traces, in a separate audit layer. Trials run sequentially.
+            text_result = build_label_text_mask(
+                raster.image,
+                [a for a in anchors if a.source != "manual" and a.text],
+                roi=options.roi,
+                min_confidence=max(0.8, options.ocr_confidence),
             )
-        ]
-        if anchors_ready
-        else [],
-        max_distance=options.label_distance,
+            unmasked_contours = trace()
+            candidates = unmasked_contours
+            active_mask = np.zeros_like(text_result.mask)
+            kept = []
+            if text_result.regions:
+                trial = trace(
+                    text_mask=text_result.mask, text_regions=text_result.regions
+                )
+                kept = uniquely_bridged(trial, len(text_result.regions))
+                if kept:
+                    active_regions = [text_result.regions[i] for i in kept]
+                    active_mask = text_result.mask_for_regions(kept)
+                    if len(kept) == len(text_result.regions):
+                        candidates = trial
+                    else:
+                        del trial
+                        candidates = trace(
+                            text_mask=active_mask, text_regions=active_regions
+                        )
+                        # Reconsidering the mask may remove a formerly unique bridge.
+                        # Prefer the untouched baseline to repeated masking attempts.
+                        if len(
+                            uniquely_bridged(candidates, len(active_regions))
+                        ) != len(active_regions):
+                            candidates = unmasked_contours
+                            kept = []
+                            active_regions = []
+                            active_mask.fill(False)
+                else:
+                    del trial
+            report["text_mask_proposed_pixels"] = int(
+                np.count_nonzero(text_result.mask)
+            )
+            report["text_mask_removed_pixels"] = int(np.count_nonzero(active_mask))
+            report["text_proposed_regions"] = [
+                {**region_record(r), "applied": i in kept}
+                for i, r in enumerate(text_result.regions)
+            ]
+            report["text_regions"] = [region_record(r) for r in active_regions]
+            report["text_mask_rejected_regions"] = len(text_result.regions) - len(
+                active_regions
+            )
+            report["unmasked_candidate_count"] = len(unmasked_contours)
+            report["text_mask_min_confidence"] = max(0.8, options.ocr_confidence)
+            if not active_regions:
+                report["warnings"].append(
+                    "No uniquely bridged OCR glyph group was confirmed; unmasked candidate geometry retained."
+                )
+            elif len(active_regions) < len(text_result.regions):
+                report["warnings"].append(
+                    "Unsupported OCR masks were rejected. Only uniquely bridged glyph regions were suppressed; unmasked geometry retained separately."
+                )
+            del text_result
+        else:
+            candidates = trace()
+        classified = classify_contours(
+            raster.image,
+            candidates,
+            color_mode=options.color_mode,
+            threshold=options.gravity_threshold,
+        )
+        if len(classified) != len(candidates):
+            raise RuntimeError("Invalid semantic classification length")
+        contours = []
+        for index, (contour, classification) in enumerate(
+            zip(candidates, classified, strict=True)
+        ):
+            accepted = (
+                classification.class_name == "gravity_candidate"
+                and float(contour.confidence) >= options.min_contour_confidence
+                and len(contour.points) >= 2
+            )
+            row = {
+                "candidate_index": index,
+                "class_name": str(classification.class_name),
+                "class_confidence": float(classification.confidence),
+                "reason": list(classification.reason),
+                "extraction_confidence": float(contour.confidence),
+                "text_bridges": [
+                    asdict(b) for b in getattr(contour, "text_bridges", ())
+                ],
+                "accepted": accepted,
+            }
+            if accepted:
+                contours.append(contour)
+                accepted_indices.append(index)
+                row.update(layer="main", Id=len(contours))
+            elif len(contour.points) >= 2:
+                review_contours.append(contour)
+                row.update(layer="review", Id=len(review_contours))
+            else:
+                row.update(layer=None, Id=None)
+            review_rows.append(row)
+        report["semantic_classifications"] = review_rows
+        report["semantic_class_counts"] = dict(
+            Counter(row["class_name"] for row in review_rows)
+        )
+        report["review_contour_count"] = len(review_contours)
+        report["warnings"].append(
+            "Experimental gravity selection: semantic classification is a reviewable heuristic, not verified gravity interpretation. All rejected valid lines remain in a separate review layer."
+        )
+        # In this mode, ordinary nearest-line OCR attribution is disabled. A
+        # supported bridge may justify assignment independently; manual points are explicit.
+        if options.labels_file is None:
+            report["warnings"].append(
+                "Experimental gravity mode does not assign numeric OCR values by nearest-line distance; manual or bridge-supported values only."
+            )
+    report.update(
+        candidate_count=len(candidates),
+        contour_count=len(contours),
+        filtered_count=len(candidates) - len(contours),
     )
+    if options.gravity_review:
+        from gravdigitizer.textmask import (
+            assign_label_regions,
+            provisional_bridge_labels,
+        )
+
+        trusted_ocr = (
+            anchors_ready
+            and options.labels_file is None
+            and options.ocr_engine == "tesseract"
+        )
+        full_direct = assign_label_regions(
+            [c.points for c in candidates],
+            active_regions,
+            [getattr(c, "text_bridges", ()) for c in candidates],
+            manual_anchors=anchors if options.labels_file is not None else [],
+            trusted_ocr=trusted_ocr,
+            max_distance=options.label_distance,
+            min_confidence=options.ocr_confidence,
+        )
+        if len(full_direct) != len(candidates):
+            raise RuntimeError("Invalid semantic label assignment length")
+        if trusted_ocr:
+            report["label_detection"] = "ocr_bridge_only"
+        provisional = provisional_bridge_labels(
+            [c.points for c in candidates],
+            active_regions,
+            [getattr(c, "text_bridges", ()) for c in candidates],
+            min_confidence=options.ocr_confidence,
+        )
+        if len(provisional) != len(candidates):
+            raise RuntimeError("Invalid provisional bridge label length")
+        report["provisional_bridge_label_count"] = sum(
+            v is not None for v in provisional
+        )
+        report["provisional_bridge_main_count"] = sum(
+            provisional[i] is not None for i in accepted_indices
+        )
+        for row, assignment, candidate in zip(
+            review_rows, full_direct, provisional, strict=True
+        ):
+            row["direct_label_evidence"] = asdict(assignment)
+            row["provisional_label_evidence"] = candidate
+        assignments = [full_direct[i] for i in accepted_indices]
+    else:
+        assignments = assign_labels(
+            [c.points for c in contours],
+            [
+                a
+                for a in anchors
+                if a.source
+                not in {"ocr_unsigned", "rapid_ocr_unsigned", "rapid_ocr_review"}
+                and (
+                    options.labels_file is not None
+                    or a.confidence >= options.ocr_confidence
+                )
+            ]
+            if anchors_ready
+            else [],
+            max_distance=options.label_distance,
+        )
     if len(assignments) != len(contours):
         raise RuntimeError("Invalid label assignment length")
+    if options.gravity_review:
+        from gravdigitizer.hachures import (
+            detect_hachures,
+            infer_hachure_values,
+            suggest_hachure_values,
+        )
+
+        report["hachure_detection_parameters"] = {
+            "min_tick_px": hmin,
+            "max_tick_px": hmax,
+            "corridor_px": options.hachure_corridor_px,
+            "min_ticks": 2,
+            "coordinate_space": "working_pixels",
+        }
+        if report["resampled"] and options.hachure_convention is not None:
+            report["warnings"].append(
+                "Hachure distances are working-pixel tolerances, not automatically scaled. Recheck tick size on the resampled image before relying on inference."
+            )
+        evidence = detect_hachures(
+            raster.image,
+            candidates,
+            color_mode=options.color_mode,
+            min_tick_px=hmin,
+            max_tick_px=hmax,
+            corridor_px=options.hachure_corridor_px,
+        )
+        report["hachure_evidence"] = [
+            {"candidate_index": int(i), **asdict(e)}
+            for i, e in sorted(evidence.items())
+        ]
+        # Unselected ring candidates remain spatial constraints. Omitting them
+        # could skip an intermediate ring and infer an incorrect contour step.
+        absence_reasons = {
+            "",
+            "no nearby label",
+            "no unambiguous label",
+            "no confirmed label bridge",
+        }
+        # Rejected candidates never seed or receive an inferred value, but
+        # direct evidence on an immediate rejected descendant must still veto
+        # confident nesting extrapolation. Keep it as explicit abstention.
+        full_assignments = [
+            LabelAssignment(None, 0.0, "unassigned", "semantic_review_direct_evidence")
+            if direct.value is not None or direct.reason not in absence_reasons
+            else LabelAssignment(None, 0.0, "unknown", "semantic_review")
+            for direct in full_direct
+        ]
+        for i, assignment in zip(accepted_indices, assignments, strict=True):
+            full_assignments[i] = assignment
+        if options.hachure_convention is not None and anchors:
+            from shapely.geometry import LineString, Point
+
+            ink_anchors = [Point(a.x, a.y) for a in anchors]
+            eligible_reasons = {
+                "",
+                "no nearby label",
+                "no unambiguous label",
+                "no confirmed label bridge",
+            }
+            blocked_count = 0
+            accepted_set = set(accepted_indices)
+            for i in range(len(candidates)):
+                current = full_assignments[i]
+                allowed = eligible_reasons if i in accepted_set else {"semantic_review"}
+                if current.value is not None or current.reason not in allowed:
+                    continue
+                line = LineString(candidates[i].points)
+                if any(
+                    line.distance(anchor) <= options.label_distance
+                    for anchor in ink_anchors
+                ):
+                    # Even unaccepted OCR (unknown sign, conflicting candidates,
+                    # no unique text bridge) is unresolved direct evidence.
+                    full_assignments[i] = LabelAssignment(
+                        None,
+                        0.0,
+                        "unassigned",
+                        "nearby unresolved direct label evidence"
+                        if i in accepted_set
+                        else "semantic_review_direct_evidence",
+                    )
+                    blocked_count += 1
+            report["hachure_blocked_nearby_label_count"] = blocked_count
+        inferred = infer_hachure_values(
+            candidates,
+            full_assignments,
+            evidence,
+            step=options.label_step,
+            convention=options.hachure_convention,
+        )
+        if len(inferred) != len(candidates):
+            raise RuntimeError("Invalid hachure assignment length")
+        previous = assignments
+        assignments = [inferred[i] for i in accepted_indices]
+        if options.label_range is not None:
+            lo, hi = options.label_range
+            assignments = [
+                old
+                if old.value is None
+                and new.value is not None
+                and not lo <= new.value <= hi
+                else new
+                for old, new in zip(previous, assignments, strict=True)
+            ]
+        for i, assignment in zip(accepted_indices, assignments, strict=True):
+            review_rows[i]["final_label_assignment"] = asdict(assignment)
+        if options.hachure_convention is not None:
+            suggestions = suggest_hachure_values(
+                candidates,
+                full_assignments,
+                evidence,
+                provisional_labels={
+                    i: value for i, value in enumerate(provisional) if value is not None
+                },
+                step=options.label_step,
+                convention=options.hachure_convention,
+            )
+            unresolved = {
+                i
+                for i, assignment in zip(accepted_indices, assignments, strict=True)
+                if assignment.value is None
+            }
+            suggestions = [
+                s
+                for s in suggestions
+                if s.candidate_index in unresolved
+                and (
+                    options.label_range is None
+                    or options.label_range[0]
+                    <= s.suggested_value
+                    <= options.label_range[1]
+                )
+            ]
+        else:
+            suggestions = []
+        for suggestion in suggestions:
+            review_rows[suggestion.candidate_index]["hachure_suggestion"] = asdict(
+                suggestion
+            )
+        report["hachure_review_suggestions"] = [asdict(s) for s in suggestions]
+        report["hachure_review_suggestion_count"] = len(suggestions)
+        report["hachure_inferred_count"] = sum(
+            old.value is None and new.value is not None
+            for old, new in zip(previous, assignments, strict=True)
+        )
     report.update(
         anchor_count=len(anchors),
         unsigned_anchor_count=sum(
@@ -480,8 +944,8 @@ def digitize_raster(
         report["warnings"].append(
             "No contour candidates passed filters; inspect source and adjust ROI/parameters."
         )
-    features = []
-    for contour, assignment in zip(contours, assignments, strict=True):
+
+    def world_geometry(contour):
         points = [(float(x), float(y)) for x, y in contour.points]
         geometry = (
             [transform * (x + 0.5, y + 0.5) for x, y in points]
@@ -492,19 +956,138 @@ def digitize_raster(
             xx, yy = zip(*geometry)
             xx, yy = coordinate_transformer.transform(xx, yy, errcheck=True)
             geometry = list(zip(xx, yy))
-        features.append(
-            ContourFeature(
-                geometry=geometry,
-                value=assignment.value,
-                confidence=float(contour.confidence),
-                source=input_path.name,
-                label_method=assignment.source,
-                label_confidence=float(assignment.confidence),
-            )
+        return geometry
+
+    features = [
+        ContourFeature(
+            geometry=world_geometry(contour),
+            value=assignment.value,
+            confidence=float(contour.confidence),
+            source=input_path.name,
+            label_method=assignment.source,
+            label_confidence=float(assignment.confidence),
         )
+        for contour, assignment in zip(contours, assignments, strict=True)
+    ]
     output_path.parent.mkdir(parents=True, exist_ok=True)
     written = export_contours(output_path, features, crs=crs if referenced else None)
     report.update(status="completed", output=str(written))
+    if options.gravity_review:
+        review_path = output_path.with_suffix(f".review{output_path.suffix}")
+        review_features = [
+            ContourFeature(
+                geometry=world_geometry(contour),
+                confidence=float(contour.confidence),
+                source=input_path.name,
+                label_method="semantic_review",
+            )
+            for contour in review_contours
+        ]
+        export_contours(review_path, review_features, crs=crs if referenced else None)
+        report["semantic_review_layer"] = str(review_path)
+        values_path = output_path.with_suffix(".values_review.csv")
+        from gravdigitizer.apply_values import layer_fingerprint
+
+        fingerprints = {
+            "main": layer_fingerprint(output_path),
+            "review": layer_fingerprint(review_path),
+        }
+        report["source_fingerprints"] = fingerprints
+        value_columns = (
+            "layer",
+            "Id",
+            "candidate_index",
+            "class_name",
+            "candidate_value",
+            "magnitude",
+            "sign_state",
+            "raw_text",
+            "candidate_source",
+            "candidate_confidence",
+            "region_index",
+            "candidate_review_only",
+            "hachure_parent_index",
+            "hachure_rule",
+            "hachure_delta",
+            "Z_mGal",
+            "Z_method",
+            "Z_confidence",
+            "Z_reason",
+            "review_required",
+            "source_fingerprint",
+            "approved",
+            "approved_value",
+        )
+        with values_path.open("w", encoding="utf-8-sig", newline="") as stream:
+            writer = csv.DictWriter(stream, fieldnames=value_columns)
+            writer.writeheader()
+            for row in review_rows:
+                if row["layer"] is None:
+                    continue
+                candidate = row.get("provisional_label_evidence") or {}
+                hachure = row.get("hachure_suggestion") or {}
+                if hachure and not candidate:
+                    candidate = {
+                        "value": hachure["suggested_value"],
+                        "magnitude": abs(hachure["suggested_value"]),
+                        "sign_state": "provisional_hachure_from_"
+                        + hachure["seed_sign_state"],
+                        "source": "hachure_review_suggestion",
+                        "confidence": hachure["confidence"],
+                    }
+                written_label = row.get("final_label_assignment") or {}
+                writer.writerow(
+                    {
+                        "layer": row["layer"],
+                        "source_fingerprint": fingerprints[row["layer"]],
+                        "approved": False,
+                        "approved_value": "",
+                        "Id": row["Id"],
+                        "candidate_index": row["candidate_index"],
+                        "class_name": row["class_name"],
+                        "candidate_value": candidate.get("value"),
+                        "magnitude": candidate.get("magnitude"),
+                        "sign_state": candidate.get("sign_state"),
+                        "raw_text": candidate.get("text"),
+                        "candidate_source": candidate.get("source"),
+                        "candidate_confidence": candidate.get("confidence"),
+                        "region_index": candidate.get("region_index"),
+                        "candidate_review_only": bool(candidate),
+                        "hachure_parent_index": hachure.get("parent_index"),
+                        "hachure_rule": hachure.get("rule"),
+                        "hachure_delta": hachure.get("delta"),
+                        "Z_mGal": written_label.get("value"),
+                        "Z_method": written_label.get("source"),
+                        "Z_confidence": written_label.get("confidence"),
+                        "Z_reason": written_label.get("reason"),
+                        "review_required": bool(candidate)
+                        or row["layer"] == "review"
+                        or written_label.get("value") is None
+                        or written_label.get("source") == "hachure_inferred",
+                    }
+                )
+        report["values_review_csv"] = str(values_path)
+        if active_mask is not None:
+            from PIL import Image
+
+            text_path = output_path.with_suffix(".textmask.png")
+            Image.fromarray(active_mask.astype(np.uint8) * 255).save(text_path)
+            report["text_mask"] = str(text_path)
+            unmasked_path = output_path.with_suffix(f".unmasked{output_path.suffix}")
+            unmasked_features = [
+                ContourFeature(
+                    geometry=world_geometry(c),
+                    confidence=float(c.confidence),
+                    source=input_path.name,
+                    label_method="unmasked_audit",
+                )
+                for c in unmasked_contours
+                if len(c.points) >= 2
+            ]
+            export_contours(
+                unmasked_path, unmasked_features, crs=crs if referenced else None
+            )
+            report["unmasked_audit_layer"] = str(unmasked_path)
     if options.export_anchors:
         path = output_path.with_suffix(".anchors.csv")
         with path.open("w", encoding="utf-8-sig", newline="") as file:
@@ -517,7 +1100,9 @@ def digitize_raster(
     if options.preview:
         path = output_path.with_suffix(".preview.png")
         try:
-            _preview(path, raster.image, contours, assignments, anchors)
+            _preview(
+                path, raster.image, contours, assignments, anchors, review_contours
+            )
             report["preview"] = str(path)
         except (OSError, ValueError, TypeError) as error:
             report["warnings"].append(f"Could not create preview: {error}")

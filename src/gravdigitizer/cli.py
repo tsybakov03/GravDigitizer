@@ -88,6 +88,22 @@ def _build_parser() -> argparse.ArgumentParser:
     c.add_argument("--keep-grid", action="store_true")
     c.add_argument("--max-gap-px", type=float)
     c.add_argument("--simplify-px", type=float, default=0.8)
+    c.add_argument(
+        "--gravity-review",
+        action="store_true",
+        help="experimental semantic gravity candidate selection; preserve rejected geometry in separate review layer",
+    )
+    c.add_argument(
+        "--gravity-threshold",
+        type=float,
+        default=0.65,
+        help="experimental classification threshold",
+    )
+    c.add_argument(
+        "--remove-label-text",
+        action="store_true",
+        help="experimental OCR-supported glyph removal/reconnection; requires --gravity-review",
+    )
     l = d.add_argument_group("contour values")
     mode = l.add_mutually_exclusive_group()
     mode.add_argument(
@@ -121,6 +137,25 @@ def _build_parser() -> argparse.ArgumentParser:
     l.add_argument("--label-step", type=float)
     l.add_argument("--label-scale", type=float, default=1.0)
     l.add_argument("--implicit-decimal-places", type=int, default=0)
+    l.add_argument(
+        "--hachure-convention",
+        choices=("decrease", "increase"),
+        help="verified map-specific direction of gravity change indicated by hachures; requires --gravity-review and --label-step",
+    )
+    l.add_argument(
+        "--hachure-tick-px",
+        type=float,
+        nargs=2,
+        metavar=("MIN", "MAX"),
+        default=(4.0, 22.0),
+        help="verified minimum/maximum tick size in working pixels (4,22 default)",
+    )
+    l.add_argument(
+        "--hachure-corridor-px",
+        type=float,
+        default=3.0,
+        help="ring corridor size in working pixels (3 default)",
+    )
     l.add_argument(
         "--unsigned-sign",
         type=int,
@@ -223,6 +258,30 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     clip_vector.add_argument(
         "--report", type=Path, help="JSON mapping report (default: output.clip.json)"
+    )
+    apply = sub.add_parser(
+        "apply-values",
+        help="apply explicitly approved signed values to exact existing main-layer IDs, without retracing",
+    )
+    apply.add_argument("vector", type=Path, help="original main Shapefile/GeoPackage")
+    apply.add_argument(
+        "--review",
+        type=Path,
+        required=True,
+        help="edited values_review.csv with explicit approvals",
+    )
+    apply.add_argument(
+        "--output", type=Path, required=True, help="new Shapefile/GeoPackage"
+    )
+    apply.add_argument(
+        "--report",
+        type=Path,
+        help="JSON audit report (default output.applied_values.json)",
+    )
+    apply.add_argument(
+        "--replace-existing",
+        action="store_true",
+        help="permit approved changes to existing non-null values",
     )
     qc = sub.add_parser(
         "qc",
@@ -339,6 +398,12 @@ def _manifest_entries(path, files, options):
         "gcps",
         "roi",
         "max_dimension",
+        "gravity_review",
+        "gravity_threshold",
+        "remove_label_text",
+        "hachure_convention",
+        "hachure_tick_px",
+        "hachure_corridor_px",
     }
     for entry in entries:
         if isinstance(entry, str):
@@ -450,7 +515,51 @@ def _manifest_entries(path, files, options):
                     f"max_dimension for {name} must be a nonnegative integer or null (native)"
                 )
             overrides["max_dimension"] = value or None
-        result.append((known[name], replace(options, **overrides)))
+        for field in ("gravity_review", "remove_label_text"):
+            if field in overrides and type(overrides[field]) is not bool:
+                raise ValueError(f"{field} must be true or false for {name}")
+        if "gravity_threshold" in overrides:
+            val = overrides["gravity_threshold"]
+            if isinstance(val, bool) or not isinstance(val, (int, float)):
+                raise ValueError(f"Invalid gravity_threshold for {name}")
+            _number(val, "gravity threshold", 0.95)
+            if val < 0.5:
+                raise ValueError(f"gravity_threshold must be 0.5..0.95 for {name}")
+        if "hachure_convention" in overrides and overrides[
+            "hachure_convention"
+        ] not in (None, "decrease", "increase"):
+            raise ValueError(f"Unknown hachure convention for {name}")
+        if "hachure_tick_px" in overrides:
+            value = overrides["hachure_tick_px"]
+            if (
+                not isinstance(value, list)
+                or len(value) != 2
+                or not all(type(v) in (float, int) for v in value)
+            ):
+                raise ValueError(f"hachure_tick_px must be [MIN,MAX] for {name}")
+            overrides["hachure_tick_px"] = tuple(value)
+        if "hachure_corridor_px" in overrides and type(
+            overrides["hachure_corridor_px"]
+        ) not in (int, float):
+            raise ValueError(f"Invalid hachure_corridor_px for {name}")
+        sheet = replace(options, **overrides)
+        hmin, hmax = sheet.hachure_tick_px
+        if (
+            not all(math.isfinite(v) for v in (hmin, hmax, sheet.hachure_corridor_px))
+            or not 0 < sheet.hachure_corridor_px < hmin < hmax
+        ):
+            raise ValueError(
+                f"Hachure distances require 0 < corridor < min tick < max tick for {name}"
+            )
+        if sheet.remove_label_text and not sheet.gravity_review:
+            raise ValueError(f"remove_label_text requires gravity_review for {name}")
+        if sheet.hachure_convention is not None and (
+            not sheet.gravity_review or sheet.label_step is None
+        ):
+            raise ValueError(
+                f"hachure_convention requires gravity_review and verified label_step for {name}"
+            )
+        result.append((known[name], sheet))
     return result
 
 
@@ -480,10 +589,29 @@ def _digitize(args):
             (args.label_distance, "label distance", None, True),
             (args.label_scale, "label scale", None, True),
             (args.simplify_px, "simplification", None, False),
+            (args.gravity_threshold, "gravity threshold", 0.95, False),
         ):
             _number(value, name, maximum, strict)
         if args.review_confidence is not None:
             _number(args.review_confidence, "review confidence", 1.0)
+        hmin, hmax = args.hachure_tick_px
+        if (
+            not all(math.isfinite(v) for v in (hmin, hmax, args.hachure_corridor_px))
+            or not 0 < args.hachure_corridor_px < hmin < hmax
+        ):
+            raise ValueError(
+                "Hachure distances require 0 < corridor < min tick < max tick"
+            )
+        if args.gravity_threshold < 0.5:
+            raise ValueError("--gravity-threshold must be 0.5..0.95")
+        if args.remove_label_text and not args.gravity_review:
+            raise ValueError("--remove-label-text requires --gravity-review")
+        if args.hachure_convention is not None and (
+            not args.gravity_review or args.label_step is None
+        ):
+            raise ValueError(
+                "--hachure-convention requires --gravity-review and verified --label-step"
+            )
         if args.max_gap_px is not None:
             _number(args.max_gap_px, "maximum gap")
         if args.label_step is not None:
@@ -535,6 +663,12 @@ def _digitize(args):
             remove_grid=not args.keep_grid,
             max_gap_px=args.max_gap_px,
             simplify_px=args.simplify_px,
+            gravity_review=args.gravity_review,
+            gravity_threshold=args.gravity_threshold,
+            remove_label_text=args.remove_label_text,
+            hachure_convention=args.hachure_convention,
+            hachure_tick_px=tuple(args.hachure_tick_px),
+            hachure_corridor_px=args.hachure_corridor_px,
             max_dimension=args.max_dimension or None,
             labels_file=args.labels,
             use_ocr=not args.no_ocr,
@@ -893,6 +1027,36 @@ def _clip(args):
         return 2
 
 
+def _apply_values(args):
+    from gravdigitizer.apply_values import apply_review_values
+    from gravdigitizer.pipeline import write_report
+
+    try:
+        report = args.report or args.output.with_suffix(".applied_values.json")
+        if report.suffix.lower() != ".json":
+            raise ValueError("Apply-values report must end in .json")
+        if report.exists() or report.resolve() in {
+            args.vector.resolve(),
+            args.review.resolve(),
+            args.output.resolve(),
+        }:
+            raise ValueError("Apply-values report must be a new distinct file")
+        result = apply_review_values(
+            args.vector,
+            args.review,
+            args.output,
+            replace_existing=args.replace_existing,
+        )
+        write_report(report, result)
+        print(
+            f"Applied {result['changed_count']} approved value(s): {args.output}. Report: {report}"
+        )
+        return 0
+    except (OSError, ValueError, TypeError, RuntimeError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 2
+
+
 def _qc(args):
     import json
 
@@ -979,4 +1143,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _qc(args)
     if args.command == "clip":
         return _clip(args)
+    if args.command == "apply-values":
+        return _apply_values(args)
     return _evaluate(args)
