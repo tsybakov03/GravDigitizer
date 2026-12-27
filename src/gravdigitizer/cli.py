@@ -104,6 +104,29 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="experimental OCR-supported glyph removal/reconnection; requires --gravity-review",
     )
+    h = d.add_argument_group("optional local hydrographic comparison")
+    h.add_argument(
+        "--hydro-layer",
+        type=Path,
+        help="local vector of independently sourced waterways/water boundaries; no network",
+    )
+    h.add_argument(
+        "--hydro-layer-name",
+        action="append",
+        help="select vector layer names; repeat or comma-separate for multiple layers",
+    )
+    h.add_argument(
+        "--hydro-georef-verified",
+        action="store_true",
+        help="confirm this sheet's geographic alignment independently; batch requires per-sheet manifest verification",
+    )
+    h.add_argument(
+        "--hydro-source-crs", help="explicit known hydrographic source CRS if needed"
+    )
+    h.add_argument(
+        "--hydro-metric-crs",
+        help="projected metre CRS for matching (defaults to metric output CRS)",
+    )
     l = d.add_argument_group("contour values")
     mode = l.add_mutually_exclusive_group()
     mode.add_argument(
@@ -404,6 +427,11 @@ def _manifest_entries(path, files, options):
         "hachure_convention",
         "hachure_tick_px",
         "hachure_corridor_px",
+        "hydro_layer",
+        "hydro_layer_names",
+        "hydro_georef_verified",
+        "hydro_source_crs",
+        "hydro_metric_crs",
     }
     for entry in entries:
         if isinstance(entry, str):
@@ -515,7 +543,7 @@ def _manifest_entries(path, files, options):
                     f"max_dimension for {name} must be a nonnegative integer or null (native)"
                 )
             overrides["max_dimension"] = value or None
-        for field in ("gravity_review", "remove_label_text"):
+        for field in ("gravity_review", "remove_label_text", "hydro_georef_verified"):
             if field in overrides and type(overrides[field]) is not bool:
                 raise ValueError(f"{field} must be true or false for {name}")
         if "gravity_threshold" in overrides:
@@ -542,6 +570,32 @@ def _manifest_entries(path, files, options):
             overrides["hachure_corridor_px"]
         ) not in (int, float):
             raise ValueError(f"Invalid hachure_corridor_px for {name}")
+        if "hydro_layer" in overrides and overrides["hydro_layer"] is not None:
+            value = overrides["hydro_layer"]
+            if not isinstance(value, str) or not value.strip():
+                raise ValueError(f"hydro_layer for {name} must be a local path or null")
+            overrides["hydro_layer"] = path.parent / value
+        if (
+            "hydro_layer_names" in overrides
+            and overrides["hydro_layer_names"] is not None
+        ):
+            value = overrides["hydro_layer_names"]
+            if (
+                not isinstance(value, list)
+                or not value
+                or any(not isinstance(v, str) or not v.strip() for v in value)
+                or len(set(value)) != len(value)
+            ):
+                raise ValueError(
+                    f"hydro_layer_names for {name} must be unique nonempty layer names"
+                )
+            overrides["hydro_layer_names"] = tuple(value)
+        for field in ("hydro_source_crs", "hydro_metric_crs"):
+            if field in overrides and overrides[field] is not None:
+                value = overrides[field]
+                if not isinstance(value, str) or not value.strip():
+                    raise ValueError(f"Invalid {field} for {name}")
+                CRS.from_user_input(value)
         sheet = replace(options, **overrides)
         hmin, hmax = sheet.hachure_tick_px
         if (
@@ -551,6 +605,22 @@ def _manifest_entries(path, files, options):
             raise ValueError(
                 f"Hachure distances require 0 < corridor < min tick < max tick for {name}"
             )
+        if sheet.hydro_layer is not None:
+            if sheet.hydro_layer.suffix.casefold() not in {".shp", ".gpkg", ".geojson"}:
+                raise ValueError(
+                    f"hydro_layer for {name} requires local .shp, .gpkg or .geojson"
+                )
+            if not sheet.gravity_review or not sheet.hydro_layer.is_file():
+                raise ValueError(
+                    f"Local hydro_layer requires existing file and gravity_review for {name}"
+                )
+        elif (
+            sheet.hydro_georef_verified
+            or sheet.hydro_layer_names
+            or sheet.hydro_source_crs
+            or sheet.hydro_metric_crs
+        ):
+            raise ValueError(f"Hydrographic options require hydro_layer for {name}")
         if sheet.remove_label_text and not sheet.gravity_review:
             raise ValueError(f"remove_label_text requires gravity_review for {name}")
         if sheet.hachure_convention is not None and (
@@ -604,6 +674,37 @@ def _digitize(args):
             )
         if args.gravity_threshold < 0.5:
             raise ValueError("--gravity-threshold must be 0.5..0.95")
+        if batch and args.hydro_georef_verified:
+            raise ValueError(
+                "Batch hydrographic georef verification must be per-sheet in manifest"
+            )
+        if args.hydro_layer_name:
+            args.hydro_layer_name = [
+                part.strip()
+                for item in args.hydro_layer_name
+                for part in item.split(",")
+            ]
+        if args.hydro_layer is not None:
+            if args.hydro_layer.suffix.casefold() not in {".shp", ".gpkg", ".geojson"}:
+                raise ValueError(
+                    "--hydro-layer requires local .shp, .gpkg or .geojson (no VRT/remote sources)"
+                )
+            if not args.gravity_review or not args.hydro_layer.is_file():
+                raise ValueError(
+                    "--hydro-layer requires existing local file and --gravity-review"
+                )
+        elif (
+            args.hydro_georef_verified
+            or args.hydro_layer_name
+            or args.hydro_source_crs
+            or args.hydro_metric_crs
+        ):
+            raise ValueError("Hydrographic options require --hydro-layer")
+        if args.hydro_layer_name and (
+            any(not n.strip() for n in args.hydro_layer_name)
+            or len(set(args.hydro_layer_name)) != len(args.hydro_layer_name)
+        ):
+            raise ValueError("--hydro-layer-name values must be nonempty and unique")
         if args.remove_label_text and not args.gravity_review:
             raise ValueError("--remove-label-text requires --gravity-review")
         if args.hachure_convention is not None and (
@@ -666,6 +767,13 @@ def _digitize(args):
             gravity_review=args.gravity_review,
             gravity_threshold=args.gravity_threshold,
             remove_label_text=args.remove_label_text,
+            hydro_layer=args.hydro_layer,
+            hydro_layer_names=tuple(args.hydro_layer_name)
+            if args.hydro_layer_name
+            else None,
+            hydro_georef_verified=args.hydro_georef_verified,
+            hydro_source_crs=args.hydro_source_crs,
+            hydro_metric_crs=args.hydro_metric_crs,
             hachure_convention=args.hachure_convention,
             hachure_tick_px=tuple(args.hachure_tick_px),
             hachure_corridor_px=args.hachure_corridor_px,
@@ -738,6 +846,11 @@ def _digitize(args):
             sheet.gcps_source.resolve()
             for _, _, sheet in jobs
             if sheet.gcps_source is not None
+        )
+        protected.update(
+            sheet.hydro_layer.resolve()
+            for _, _, sheet in jobs
+            if sheet.hydro_layer is not None
         )
         if report_path.resolve() in protected:
             raise ValueError("Report would overwrite an input")

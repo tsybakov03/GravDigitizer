@@ -1514,3 +1514,319 @@ def test_rejected_descendant_direct_evidence_blocks_hachure_assignment(
     frame = gpd.read_file(out)
     assert frame.Z_mGal.iloc[0] == -38.5 and np.isnan(frame.Z_mGal.iloc[1])
     assert gpd.read_file(out.with_suffix(".review.gpkg")).Z_mGal.isna().all()
+
+
+def test_local_hydro_overlay_repartitions_and_preserves_review_binding(
+    tmp_path, monkeypatch
+):
+    import csv
+    from types import SimpleNamespace
+
+    from shapely.geometry import LineString
+
+    from gravdigitizer import contours, semantic
+    from gravdigitizer.apply_values import layer_fingerprint
+    from gravdigitizer.contours import PixelContour
+
+    src = tmp_path / "map.tif"
+    _image(src)
+    lines = [
+        PixelContour(np.array([[20, y], [70, y], [130, y]]), 110, 0.95, False)
+        for y in (30, 70, 100)
+    ]
+    monkeypatch.setattr(contours, "extract_contours", lambda *args, **kwargs: lines)
+    monkeypatch.setattr(
+        semantic,
+        "classify_contours",
+        lambda *args, **kwargs: [
+            SimpleNamespace(
+                class_name="gravity_candidate", confidence=0.95, reason=("test",)
+            )
+            for _ in lines
+        ],
+    )
+    hydro = tmp_path / "local_hydro.gpkg"
+
+    # First and second candidates parallel matched waterway. Third crosses only.
+    def world(x, y):
+        return (500000 + (x + 0.5) * 10, 7000000 - (y + 0.5) * 10)
+
+    gpd.GeoDataFrame(
+        {"osm_id": [1, 2, 3]},
+        geometry=[
+            LineString([world(10, 30), world(140, 30)]),
+            LineString([world(10, 70), world(140, 70)]),
+            LineString([world(80, 90), world(80, 130)]),
+        ],
+        crs="EPSG:32650",
+    ).to_file(hydro, driver="GPKG", layer="waterways", index=False)
+    gpd.GeoDataFrame(
+        geometry=[LineString([world(10, 5), world(140, 5)])], crs="EPSG:32650"
+    ).to_file(hydro, driver="GPKG", layer="water_areas", index=False)
+    before = hydro.read_bytes()
+    labels = tmp_path / "anchors.csv"
+    labels.write_text("x,y,value\n65,70,-38.5\n")
+    out = tmp_path / "selected.shp"
+    args = [
+        "digitize",
+        str(src),
+        "--output",
+        str(out),
+        "--gravity-review",
+        "--labels",
+        str(labels),
+        "--hydro-layer",
+        str(hydro),
+        "--hydro-layer-name",
+        "waterways,water_areas",
+        "--hydro-georef-verified",
+        "--target-crs",
+        "EPSG:32651",
+        "--hydro-metric-crs",
+        "EPSG:32651",
+    ]
+    assert main(args) == 0
+    report = _summary(out)
+    details = report["hydrographic_overlay"]
+    assert (
+        details["status"] == "completed"
+        and details["downgraded_count"] == 1
+        and details["protected_count"] == 1
+    )
+    assert [row["layer"] for row in details["metadata"]["layers"]] == [
+        "waterways",
+        "water_areas",
+    ]
+    assert details["geometry_crs"] == "EPSG:32650"
+    assert details["output_crs"] == "EPSG:32651"
+    assert report["contour_count"] == 2 and report["review_contour_count"] == 1
+    assert [r["hydro_action"] for r in report["semantic_classifications"]] == [
+        "downgraded_to_review",
+        "protected",
+        "retained",
+    ]
+    assert [(r["layer"], r["Id"]) for r in report["semantic_classifications"]] == [
+        ("review", 1),
+        ("main", 1),
+        ("main", 2),
+    ]
+    main_frame = gpd.read_file(out)
+    assert main_frame.Z_mGal.iloc[0] == -38.5 and np.isnan(main_frame.Z_mGal.iloc[1])
+    review = out.with_suffix(".review.shp")
+    assert len(gpd.read_file(review)) == 1 and gpd.read_file(review).Z_mGal.isna().all()
+    assert hydro.read_bytes() == before
+    with out.with_suffix(".values_review.csv").open(
+        encoding="utf-8-sig", newline=""
+    ) as stream:
+        rows = list(csv.DictReader(stream))
+    assert rows[0]["hydro_action"] == "downgraded_to_review" and rows[0][
+        "source_fingerprint"
+    ] == layer_fingerprint(review)
+    assert all(
+        r["source_fingerprint"] == layer_fingerprint(out)
+        for r in rows
+        if r["layer"] == "main"
+    )
+
+
+def test_hydro_abstains_without_verified_georef_and_blocks_source_collision(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from shapely.geometry import LineString
+
+    from gravdigitizer import contours, semantic
+    from gravdigitizer.contours import PixelContour
+
+    src = tmp_path / "map.tif"
+    _image(src, georef=False)
+    monkeypatch.setattr(
+        contours,
+        "extract_contours",
+        lambda *args, **kwargs: [
+            PixelContour(np.array([[20, 50], [100, 50]]), 80, 0.9, False)
+        ],
+    )
+    monkeypatch.setattr(
+        semantic,
+        "classify_contours",
+        lambda *args, **kwargs: [
+            SimpleNamespace(
+                class_name="gravity_candidate", confidence=0.9, reason=("test",)
+            )
+        ],
+    )
+    hydro = tmp_path / "water.gpkg"
+    gpd.GeoDataFrame(
+        geometry=[LineString([(0, 0), (10, 10)])], crs="EPSG:32650"
+    ).to_file(hydro, driver="GPKG", index=False)
+    old = hydro.read_bytes()
+    out = tmp_path / "pixel.gpkg"
+    flags = [
+        "--gravity-review",
+        "--no-ocr",
+        "--allow-pixel",
+        "--hydro-layer",
+        str(hydro),
+        "--hydro-georef-verified",
+    ]
+    assert main(["digitize", str(src), "--output", str(out), *flags]) == 0
+    report = _summary(out)
+    assert (
+        report["hydrographic_overlay"]["status"] == "abstained"
+        and report["contour_count"] == 1
+    )
+    assert (
+        main(["digitize", str(src), "--output", str(hydro), *flags, "--overwrite"]) == 1
+    )
+    assert hydro.read_bytes() == old
+    # Georeferenced raster without explicit sheet verification must also abstain.
+    geo = tmp_path / "geo.tif"
+    _image(geo)
+    other = tmp_path / "unverified.gpkg"
+    assert (
+        main(
+            [
+                "digitize",
+                str(geo),
+                "--output",
+                str(other),
+                "--gravity-review",
+                "--no-ocr",
+                "--hydro-layer",
+                str(hydro),
+            ]
+        )
+        == 0
+    )
+    assert _summary(other)["hydrographic_overlay"]["status"] == "abstained"
+    unsuitable = tmp_path / "bad_metric.gpkg"
+    assert (
+        main(
+            [
+                "digitize",
+                str(geo),
+                "--output",
+                str(unsuitable),
+                "--gravity-review",
+                "--no-ocr",
+                "--hydro-layer",
+                str(hydro),
+                "--hydro-georef-verified",
+                "--hydro-metric-crs",
+                "EPSG:3857",
+            ]
+        )
+        == 0
+    )
+    invalid_report = _summary(unsuitable)
+    assert (
+        invalid_report["hydrographic_overlay"]["status"] == "abstained"
+        and invalid_report["contour_count"] == 1
+    )
+    assert "Web Mercator" in invalid_report["hydrographic_overlay"]["reason"]
+    vrt = tmp_path / "remote.vrt"
+    vrt.write_text("<OGRVRTDataSource/>")
+    assert (
+        main(
+            [
+                "digitize",
+                str(geo),
+                "--output",
+                str(tmp_path / "bad.gpkg"),
+                "--gravity-review",
+                "--no-ocr",
+                "--hydro-layer",
+                str(vrt),
+                "--hydro-georef-verified",
+            ]
+        )
+        == 2
+    )
+
+
+def test_hydro_manifest_relative_paths_and_per_sheet_verification(
+    tmp_path, monkeypatch
+):
+    from types import SimpleNamespace
+
+    from shapely.geometry import LineString
+
+    from gravdigitizer import contours, semantic
+    from gravdigitizer.contours import PixelContour
+
+    maps = tmp_path / "maps"
+    maps.mkdir()
+    _image(maps / "one.tif")
+    _image(maps / "two.tif")
+    monkeypatch.setattr(
+        contours,
+        "extract_contours",
+        lambda *args, **kwargs: [
+            PixelContour(np.array([[20, 50], [100, 50]]), 80, 0.9, False)
+        ],
+    )
+    monkeypatch.setattr(
+        semantic,
+        "classify_contours",
+        lambda *args, **kwargs: [
+            SimpleNamespace(
+                class_name="gravity_candidate", confidence=0.9, reason=("test",)
+            )
+        ],
+    )
+    control = tmp_path / "control"
+    control.mkdir()
+    hydro = control / "water.geojson"
+    gpd.GeoDataFrame(
+        geometry=[LineString([(500205, 6999495), (501005, 6999495)])], crs="EPSG:32650"
+    ).to_file(hydro, driver="GeoJSON", index=False)
+    manifest = control / "sheets.json"
+    manifest.write_text(
+        json.dumps(
+            [
+                {
+                    "file": "one.tif",
+                    "hydro_layer": "water.geojson",
+                    "hydro_georef_verified": True,
+                },
+                {
+                    "file": "two.tif",
+                    "hydro_layer": "water.geojson",
+                    "hydro_georef_verified": False,
+                },
+            ]
+        )
+    )
+    base = [
+        "digitize",
+        str(maps),
+        "--manifest",
+        str(manifest),
+        "--gravity-review",
+        "--no-ocr",
+        "--format",
+        "gpkg",
+    ]
+    out = tmp_path / "out"
+    assert main([*base, "--output", str(out)]) == 0
+    rows = json.loads((out / "report.json").read_text())["maps"]
+    assert [r["hydrographic_overlay"]["status"] for r in rows] == [
+        "completed",
+        "abstained",
+    ]
+    assert [r["contour_count"] for r in rows] == [0, 1]
+    assert (
+        main(
+            [
+                *base,
+                "--output",
+                str(tmp_path / "bad"),
+                "--hydro-layer",
+                str(hydro),
+                "--hydro-georef-verified",
+            ]
+        )
+        == 2
+    )

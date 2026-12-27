@@ -31,6 +31,11 @@ class DigitizeOptions:
     gravity_review: bool = False
     gravity_threshold: float = 0.65
     remove_label_text: bool = False
+    hydro_layer: Path | None = None
+    hydro_layer_names: tuple[str, ...] | None = None
+    hydro_source_crs: str | None = None
+    hydro_metric_crs: str | None = None
+    hydro_georef_verified: bool = False
     hachure_convention: str | None = None
     hachure_tick_px: tuple[float, float] = (4.0, 22.0)
     hachure_corridor_px: float = 3.0
@@ -207,6 +212,34 @@ def digitize_raster(
         raise ValueError(
             "Gravity classification threshold must be between 0.5 and 0.95"
         )
+    if options.hydro_layer is not None:
+        if Path(options.hydro_layer).suffix.casefold() not in {
+            ".shp",
+            ".gpkg",
+            ".geojson",
+        }:
+            raise ValueError(
+                "Hydrographic source requires local .shp, .gpkg or .geojson"
+            )
+        if not options.gravity_review:
+            raise ValueError("Hydrographic overlay requires gravity review mode")
+        from pyproj import network
+
+        if network.is_network_enabled():
+            raise ValueError(
+                "Hydrographic overlay requires PROJ network disabled; no network grid downloads allowed"
+            )
+        if not Path(options.hydro_layer).is_file():
+            raise FileNotFoundError(
+                f"Local hydrographic layer not found: {options.hydro_layer}"
+            )
+    elif (
+        options.hydro_georef_verified
+        or options.hydro_layer_names
+        or options.hydro_source_crs
+        or options.hydro_metric_crs
+    ):
+        raise ValueError("Hydrographic options require an explicit local hydro layer")
     if options.remove_label_text and not options.gravity_review:
         raise ValueError("Text removal requires gravity review mode")
     hmin, hmax = options.hachure_tick_px
@@ -278,6 +311,7 @@ def digitize_raster(
             options.world_file,
             options.labels_file,
             options.register_reference,
+            options.hydro_layer,
         )
         if p is not None
     }
@@ -285,6 +319,14 @@ def digitize_raster(
         raise ValueError(
             "An output would overwrite a source raster, control file or reviewed anchors"
         )
+    if options.hydro_layer is not None:
+        hydro = Path(options.hydro_layer)
+        if any(
+            p.parent.resolve() == hydro.parent.resolve()
+            and p.stem.casefold() == hydro.stem.casefold()
+            for p in generated
+        ):
+            raise ValueError("Output basename collides with local hydrographic source")
     raster = load_raster(
         input_path,
         gcps=options.gcps,
@@ -404,6 +446,7 @@ def digitize_raster(
         )
         return report
     report["coordinate_space"] = "world" if referenced else "pixel_centers_x_col_y_row"
+    native_crs = crs if referenced else None
     coordinate_transformer = None
     if referenced and options.target_crs is not None:
         from pyproj import CRS, Transformer
@@ -423,6 +466,23 @@ def digitize_raster(
             "Output is pixel coordinates only, without CRS; target CRS does not apply."
         )
     report["output_crs"] = str(crs) if referenced else None
+
+    def native_world_geometry(contour):
+        points = [(float(x), float(y)) for x, y in contour.points]
+        return (
+            [transform * (x + 0.5, y + 0.5) for x, y in points]
+            if referenced
+            else points
+        )
+
+    def world_geometry(contour):
+        geometry = native_world_geometry(contour)
+        if coordinate_transformer is not None:
+            xx, yy = zip(*geometry)
+            xx, yy = coordinate_transformer.transform(xx, yy, errcheck=True)
+            geometry = list(zip(xx, yy))
+        return geometry
+
     if (report["rectified"] or report["resampled"]) and (
         options.roi is not None or options.labels_file is not None
     ):
@@ -745,6 +805,148 @@ def digitize_raster(
         ):
             row["direct_label_evidence"] = asdict(assignment)
             row["provisional_label_evidence"] = candidate
+        if options.hydro_layer is not None:
+            from pyproj import CRS
+
+            hydro_detail = {
+                "status": "abstained",
+                "source": str(options.hydro_layer),
+                "layer_names": options.hydro_layer_names,
+                "source_crs_override": options.hydro_source_crs,
+                "georef_verified_explicitly": options.hydro_georef_verified,
+                "geometry_crs": str(native_crs) if referenced else None,
+                "output_crs": str(crs) if referenced else None,
+                "comparison_crs": None,
+                "downgraded_count": 0,
+                "note": "External local hydrographic comparison only; never erase geometry, infer values or upload source maps.",
+            }
+            report["hydrographic_overlay"] = hydro_detail
+            if not referenced or approx or not options.hydro_georef_verified:
+                hydro_detail["reason"] = (
+                    "requires reliable geographic coordinates and explicit verified georeferencing"
+                )
+            else:
+                metric = CRS.from_user_input(options.hydro_metric_crs or crs)
+                if (
+                    not metric.is_projected
+                    or not metric.axis_info
+                    or any(
+                        abs(a.unit_conversion_factor - 1) > 1e-9
+                        for a in metric.axis_info[:2]
+                    )
+                ):
+                    hydro_detail["reason"] = (
+                        "metric projected comparison CRS required; set --hydro-metric-crs explicitly"
+                    )
+                else:
+                    from shapely.geometry import LineString
+
+                    from gravdigitizer.hydro_overlay import (
+                        HydroTransformError,
+                        load_hydro_layer,
+                    )
+
+                    trial = []
+                    overlay = None
+                    try:
+                        overlay = load_hydro_layer(
+                            options.hydro_layer,
+                            source_crs=options.hydro_source_crs,
+                            metric_crs=metric,
+                            layers=options.hydro_layer_names,
+                        )
+                        hydro_detail["metadata"] = overlay.metadata
+                        if not overlay.metadata.get("indexed_segment_count"):
+                            hydro_detail["reason"] = (
+                                "local hydrographic layer has no usable line or water-boundary segments"
+                            )
+                        else:
+                            for i in accepted_indices:
+                                is_protected = (
+                                    bool(getattr(candidates[i], "text_bridges", ()))
+                                    or full_direct[i].value is not None
+                                )
+                                evidence = overlay.match(
+                                    LineString(native_world_geometry(candidates[i])),
+                                    geometry_crs=native_crs,
+                                    protected=is_protected,
+                                )
+                                trial.append((i, is_protected, evidence))
+                            hydro_detail.update(
+                                status="completed",
+                                reason=None,
+                                comparison_crs=metric.to_string(),
+                            )
+                    except HydroTransformError as error:
+                        # One unsafe operation makes the entire overlay abstain.
+                        # No row mutations occur before the full trial succeeds.
+                        hydro_detail["reason"] = str(error)
+                    if overlay is not None:
+                        hydro_detail["candidate_coordinate_operations"] = list(
+                            overlay.candidate_operations.values()
+                        )
+                    hydro_detail["thresholds"] = {
+                        "tolerance_m": 75,
+                        "sample_m": 25,
+                        "angle_deg": 30,
+                        "min_run_m": 300,
+                        "min_coverage": 0.65,
+                    }
+                    if hydro_detail["status"] == "completed":
+                        hydro_detail["tested_main_count"] = len(trial)
+                        hydro_detail["protected_count"] = sum(
+                            protected for _, protected, _ in trial
+                        )
+                        for i, is_protected, evidence in trial:
+                            row = review_rows[i]
+                            row["pre_hydro_layer"] = row["layer"]
+                            row["pre_hydro_Id"] = row["Id"]
+                            row["hydrographic_evidence"] = asdict(evidence)
+                            row["hydro_action"] = (
+                                "protected" if is_protected else "retained"
+                            )
+                            if evidence.review_recommended and not is_protected:
+                                row["accepted"] = False
+                                row["pre_hydro_class_name"] = row["class_name"]
+                                row["class_name"] = "ambiguous"
+                                row["reason"].append(
+                                    "local_hydrographic_alignment_review"
+                                )
+                                row["hydro_action"] = "downgraded_to_review"
+                                hydro_detail["downgraded_count"] += 1
+                        # Repartition and assign final Ids before applying values or writing CSVs.
+                        accepted_indices, contours, review_contours = [], [], []
+                        for i, (row, contour) in enumerate(
+                            zip(review_rows, candidates, strict=True)
+                        ):
+                            if row["accepted"]:
+                                accepted_indices.append(i)
+                                contours.append(contour)
+                                row.update(layer="main", Id=len(contours))
+                            elif len(contour.points) >= 2:
+                                review_contours.append(contour)
+                                row.update(layer="review", Id=len(review_contours))
+                            else:
+                                row.update(layer=None, Id=None)
+                        report.update(
+                            contour_count=len(contours),
+                            review_contour_count=len(review_contours),
+                            filtered_count=len(candidates) - len(contours),
+                            semantic_class_counts=dict(
+                                Counter(row["class_name"] for row in review_rows)
+                            ),
+                            provisional_bridge_main_count=sum(
+                                provisional[i] is not None for i in accepted_indices
+                            ),
+                        )
+            if hydro_detail["status"] == "abstained":
+                report["warnings"].append(
+                    "Hydrographic overlay abstained: " + hydro_detail["reason"]
+                )
+            else:
+                report["warnings"].append(
+                    "Local hydrographic alignment is review evidence, not proof: river mapping may be sparse, disconnected fragments may combine into a matched run, historic map and modern geography may differ. All flagged lines retained in review."
+                )
         assignments = [full_direct[i] for i in accepted_indices]
     else:
         assignments = assign_labels(
@@ -945,19 +1147,6 @@ def digitize_raster(
             "No contour candidates passed filters; inspect source and adjust ROI/parameters."
         )
 
-    def world_geometry(contour):
-        points = [(float(x), float(y)) for x, y in contour.points]
-        geometry = (
-            [transform * (x + 0.5, y + 0.5) for x, y in points]
-            if referenced
-            else points
-        )
-        if coordinate_transformer is not None:
-            xx, yy = zip(*geometry)
-            xx, yy = coordinate_transformer.transform(xx, yy, errcheck=True)
-            geometry = list(zip(xx, yy))
-        return geometry
-
     features = [
         ContourFeature(
             geometry=world_geometry(contour),
@@ -998,6 +1187,11 @@ def digitize_raster(
             "Id",
             "candidate_index",
             "class_name",
+            "hydro_action",
+            "hydro_coverage",
+            "hydro_run_m",
+            "hydro_reason",
+            "hydro_sources",
             "candidate_value",
             "magnitude",
             "sign_state",
@@ -1036,6 +1230,7 @@ def digitize_raster(
                         "confidence": hachure["confidence"],
                     }
                 written_label = row.get("final_label_assignment") or {}
+                hydro = row.get("hydrographic_evidence") or {}
                 writer.writerow(
                     {
                         "layer": row["layer"],
@@ -1045,6 +1240,15 @@ def digitize_raster(
                         "Id": row["Id"],
                         "candidate_index": row["candidate_index"],
                         "class_name": row["class_name"],
+                        "hydro_action": row.get("hydro_action"),
+                        "hydro_coverage": hydro.get("coverage"),
+                        "hydro_run_m": hydro.get("max_run_m"),
+                        "hydro_reason": hydro.get("reason"),
+                        "hydro_sources": json.dumps(
+                            hydro.get("matched_sources"), ensure_ascii=False
+                        )
+                        if hydro.get("matched_sources")
+                        else "",
                         "candidate_value": candidate.get("value"),
                         "magnitude": candidate.get("magnitude"),
                         "sign_state": candidate.get("sign_state"),
