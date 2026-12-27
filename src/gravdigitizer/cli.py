@@ -311,6 +311,13 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="permit approved changes to existing non-null values",
     )
+    restore = sub.add_parser(
+        "apply-gap-restorations",
+        help="apply explicitly approved, fingerprint-bound main-to-main gap plan",
+    )
+    restore.add_argument("plan", type=Path)
+    restore.add_argument("--output", type=Path, required=True)
+    restore.add_argument("--report", type=Path)
     qc = sub.add_parser(
         "qc",
         help="read-only geometry/schema/quality audit; flags are review suggestions",
@@ -1202,6 +1209,19 @@ def _apply_values(args):
         return 2
 
 
+def _restore_gaps(args):
+    from gravdigitizer.restore_gaps import apply_gap_restorations
+
+    try:
+        report = args.report or args.output.with_suffix(".gap_restored.json")
+        result = apply_gap_restorations(args.plan, args.output, report)
+        print(f"Restored {result['restored_count']} reviewed gap(s): {args.output}")
+        return 0
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 2
+
+
 def _qc(args):
     import json
 
@@ -1290,4 +1310,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _clip(args)
     if args.command == "apply-values":
         return _apply_values(args)
+    if args.command == "apply-gap-restorations":
+        return _restore_gaps(args)
     return _evaluate(args)

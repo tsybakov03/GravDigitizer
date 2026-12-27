@@ -1,0 +1,152 @@
+{
+  "schema_version": "gravdigitizer.restore-gap.v1",
+  "operation": "restore_reviewed_gaps",
+  "example_only": true,
+  "source": {
+    "sheet": "synthetic_sheet",
+    "raster": "sheet.tif",
+    "raw_raster_sha256": "<actual SHA256>",
+    "source_sidecar_hashes": {},
+    "working_raster_sha256": "<actual SHA256>",
+    "working_width": 512,
+    "working_height": 512,
+    "coordinate_space": "working_pixel_centers_x_col_y_row",
+    "working_affine": [
+      5,
+      0,
+      100000,
+      0,
+      -5,
+      7000000
+    ],
+    "working_crs_wkt": "<exact WKT>",
+    "output_crs_wkt": "<exact WKT>",
+    "rectified": false,
+    "resampled": false,
+    "run_report_sha256": "<actual SHA256>",
+    "gap_csv_sha256": "<actual SHA256>",
+    "textmask_sha256": "<actual SHA256>",
+    "main_fingerprint": "sha256:<actual>",
+    "review_fingerprint": "sha256:<actual>",
+    "unmasked_fingerprint": "sha256:<actual>",
+    "paths": {
+      "raster": "sheet.tif",
+      "main": "sheet.gpkg",
+      "review": "sheet.review.gpkg",
+      "unmasked": "sheet.unmasked.gpkg",
+      "report": "sheet.report.json",
+      "gap_csv": "sheet.gap_ocr_review.csv",
+      "textmask": "sheet.textmask.png"
+    }
+  },
+  "approvals": [
+    {
+      "proposal_index": 0,
+      "gap_row_sha256": "<canonical logical row SHA256>",
+      "unmasked": [
+        {
+          "Id": 10,
+          "endpoint_xy_px": [
+            110,
+            107
+          ]
+        },
+        {
+          "Id": 21,
+          "endpoint_xy_px": [
+            185,
+            107
+          ]
+        }
+      ],
+      "parents": [
+        {
+          "layer": "main",
+          "Id": 2,
+          "endpoint_side": "end",
+          "endpoint_xy_px": [
+            110,
+            107
+          ],
+          "endpoint_xy_world": [
+            100552.5,
+            6999462.5
+          ],
+          "geometry_sha256": "<orientation-sensitive WKB SHA256>",
+          "correspondence_note": "synthetic visual continuation"
+        },
+        {
+          "layer": "main",
+          "Id": 5,
+          "endpoint_side": "start",
+          "endpoint_xy_px": [
+            185,
+            107
+          ],
+          "endpoint_xy_world": [
+            100927.5,
+            6999462.5
+          ],
+          "geometry_sha256": "<orientation-sensitive WKB SHA256>",
+          "correspondence_note": "synthetic visual continuation"
+        }
+      ],
+      "connector": {
+        "points_xy_px": [
+          [
+            110,
+            107
+          ],
+          [
+            145,
+            107
+          ],
+          [
+            185,
+            107
+          ]
+        ],
+        "label_polygon_xy_px": [
+          [
+            109,
+            92
+          ],
+          [
+            186,
+            92
+          ],
+          [
+            186,
+            122
+          ],
+          [
+            109,
+            122
+          ]
+        ],
+        "max_reviewed_length_px": 75,
+        "evidence_note": "synthetic text gap, unique continuation"
+      },
+      "review": {
+        "geometry_approved": false,
+        "whole_features_verified_gravity": false,
+        "signed_value_approved": false,
+        "approved_value": "-38.5",
+        "raw_text_reviewed": "385",
+        "calibration": {
+          "unsigned_sign": -1,
+          "implicit_decimal_places": 1,
+          "label_step_mgal": 0.5,
+          "label_range_mgal": [
+            -50,
+            -20
+          ],
+          "legend_evidence": "<actual verified map legend>"
+        },
+        "reviewer": "<actual reviewer>",
+        "reviewed_at_utc": "<actual timestamp>",
+        "note": "Illustrative schema only, no approvals"
+      }
+    }
+  ]
+}
