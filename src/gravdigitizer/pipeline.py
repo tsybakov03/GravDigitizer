@@ -31,6 +31,7 @@ class DigitizeOptions:
     gravity_review: bool = False
     gravity_threshold: float = 0.65
     remove_label_text: bool = False
+    gap_ocr_review: bool = False
     hydro_layer: Path | None = None
     hydro_layer_names: tuple[str, ...] | None = None
     hydro_source_crs: str | None = None
@@ -119,6 +120,13 @@ def _check_output(path, options):
     mask = path.with_suffix(".textmask.png")
     unmasked = path.with_suffix(f".unmasked{path.suffix}")
     value_review = path.with_suffix(".values_review.csv")
+    gap_review = path.with_suffix(".gap_ocr_review.csv")
+    if not options.gap_ocr_review and gap_review.exists():
+        raise ValueError(
+            "Existing gap OCR review shares this basename; choose a different output when disabling it"
+        )
+    if options.gap_ocr_review:
+        paths.append(gap_review)
     if not options.gravity_review and (review.exists() or value_review.exists()):
         raise ValueError(
             "Existing semantic review layer shares this basename; choose a different output for baseline mode"
@@ -240,6 +248,16 @@ def digitize_raster(
         or options.hydro_metric_crs
     ):
         raise ValueError("Hydrographic options require an explicit local hydro layer")
+    if options.gap_ocr_review and (
+        not options.gravity_review
+        or not options.remove_label_text
+        or not options.use_ocr
+        or options.ocr_engine != "rapid"
+        or options.labels_file is not None
+    ):
+        raise ValueError(
+            "Gap OCR review requires gravity review, text masking, local RapidOCR and no manual/no-OCR mode"
+        )
     if options.remove_label_text and not options.gravity_review:
         raise ValueError("Text removal requires gravity review mode")
     hmin, hmax = options.hachure_tick_px
@@ -299,6 +317,8 @@ def digitize_raster(
                 output_path.with_suffix(f".unmasked{output_path.suffix}"),
             )
         )
+    if options.gap_ocr_review:
+        generated.append(output_path.with_suffix(".gap_ocr_review.csv"))
     if options.preview:
         generated.append(output_path.with_suffix(".preview.png"))
     if options.export_anchors:
@@ -611,6 +631,9 @@ def digitize_raster(
     active_mask = None
     active_regions = []
     unmasked_contours = None
+    gap_result = None
+    gap_negative_positions = []
+    gap_conflict_records = []
     if options.gravity_review:
         from gravdigitizer.semantic import classify_contours
 
@@ -703,6 +726,45 @@ def digitize_raster(
                     "Unsupported OCR masks were rejected. Only uniquely bridged glyph regions were suppressed; unmasked geometry retained separately."
                 )
             del text_result
+            if options.gap_ocr_review:
+                import cv2
+
+                from gravdigitizer.gap_ocr import propose_gap_review_anchors
+
+                # Geometry already finalized using only normal OCR. Gap OCR may
+                # propose false numbers beside profile/river strokes; its new
+                # proposals never enter masking, bridging or contour inference.
+                old_threads = cv2.getNumThreads()
+                try:
+                    gap_result = propose_gap_review_anchors(
+                        raster.image,
+                        unmasked_contours,
+                        existing_anchors=anchors,
+                        min_confidence=max(0.8, options.ocr_confidence),
+                        value_range=options.label_range,
+                        value_step=options.label_step,
+                        value_scale=options.label_scale,
+                        implicit_decimal_places=options.implicit_decimal_places,
+                        unsigned_sign=options.unsigned_sign,
+                        roi=options.roi,
+                    )
+                    report["gap_ocr_review"] = {
+                        "status": "completed",
+                        "stats": gap_result.stats,
+                        "proposals": [asdict(p) for p in gap_result.proposals],
+                        "note": "Review only on unmasked working-raster paths. New proposals do not change line geometry or assign values; conflicting or nearby unresolved evidence can veto value suggestions.",
+                    }
+                except (RuntimeError, ImportError) as error:
+                    report["gap_ocr_review"] = {
+                        "status": "unavailable",
+                        "reason": str(error),
+                        "proposals": [],
+                    }
+                    report["warnings"].append(
+                        "Gap OCR review unavailable: " + str(error)
+                    )
+                finally:
+                    cv2.setNumThreads(old_threads)
         else:
             candidates = trace()
         classified = classify_contours(
@@ -794,6 +856,80 @@ def digitize_raster(
         )
         if len(provisional) != len(candidates):
             raise RuntimeError("Invalid provisional bridge label length")
+        if gap_result is not None:
+            # Preserve conflicting raw readings and abstain from even a signed
+            # provisional value on the associated region. It cannot seed a
+            # hachure review suggestion until reviewed by a person.
+            for proposal_index, proposal in enumerate(gap_result.proposals):
+                is_conflict = proposal.status.startswith("conflicting")
+                if proposal.anchor is not None:
+                    center = (proposal.anchor.x, proposal.anchor.y)
+                elif is_conflict:
+                    # Even an internally contradictory recognition may have no
+                    # accepted anchor; preserve the observed gap center as
+                    # spatial negative evidence, never as a value.
+                    center = getattr(proposal, "conflict_center", None)
+                    if center is None:
+                        center = tuple(
+                            np.asarray(proposal.endpoints, dtype=float).mean(axis=0)
+                        )
+                else:
+                    continue
+                xy = tuple(float(v) for v in center)
+                if len(xy) != 2 or not all(math.isfinite(v) for v in xy):
+                    raise RuntimeError("Invalid gap OCR negative-evidence coordinates")
+                if proposal.status != "duplicate_existing_anchor":
+                    gap_negative_positions.append(xy)
+                if is_conflict:
+                    gap_conflict_records.append(
+                        {
+                            "proposal_index": proposal_index,
+                            "center_xy": xy,
+                            "status": proposal.status,
+                            "readings": proposal.readings,
+                            "anchor": asdict(proposal.anchor)
+                            if proposal.anchor is not None
+                            else None,
+                        }
+                    )
+            report["gap_ocr_review"]["negative_evidence_positions"] = (
+                gap_negative_positions
+            )
+            scale = float(np.clip(max(raster.width, raster.height) * 0.0042, 12, 24))
+            radius = max(8, scale * 0.8)
+            n_conflict = 0
+            for i, record in enumerate(provisional):
+                if record is None:
+                    continue
+                indices = {
+                    reading["region_index"] for reading in record.get("readings", [])
+                }
+                matches = [
+                    record
+                    for record in gap_conflict_records
+                    if any(
+                        math.hypot(
+                            record["center_xy"][0] - active_regions[j].anchor.x,
+                            record["center_xy"][1] - active_regions[j].anchor.y,
+                        )
+                        <= radius
+                        for j in indices
+                    )
+                ]
+                if matches:
+                    provisional[i] = {
+                        **record,
+                        "value": None,
+                        "magnitude": None,
+                        "sign_state": "conflict",
+                        "gap_ocr_conflicts": matches,
+                    }
+                    n_conflict += 1
+            report["gap_ocr_review"]["conflicting_bridge_values_abstained"] = n_conflict
+            if n_conflict:
+                report["warnings"].append(
+                    "Gap OCR conflicted with existing bridge proposals; affected physical candidate values were set to review-only conflict, not silently resolved."
+                )
         report["provisional_bridge_label_count"] = sum(
             v is not None for v in provisional
         )
@@ -1016,10 +1152,13 @@ def digitize_raster(
         ]
         for i, assignment in zip(accepted_indices, assignments, strict=True):
             full_assignments[i] = assignment
-        if options.hachure_convention is not None and anchors:
+        if options.hachure_convention is not None and (
+            anchors or gap_negative_positions
+        ):
             from shapely.geometry import LineString, Point
 
             ink_anchors = [Point(a.x, a.y) for a in anchors]
+            gap_points = [Point(*xy) for xy in gap_negative_positions]
             eligible_reasons = {
                 "",
                 "no nearby label",
@@ -1027,29 +1166,51 @@ def digitize_raster(
                 "no confirmed label bridge",
             }
             blocked_count = 0
+            gap_blocked_count = 0
             accepted_set = set(accepted_indices)
             for i in range(len(candidates)):
                 current = full_assignments[i]
                 allowed = eligible_reasons if i in accepted_set else {"semantic_review"}
-                if current.value is not None or current.reason not in allowed:
+                if current.value is not None or (
+                    current.reason not in allowed
+                    and not (
+                        gap_points and current.reason == "provisional label bridge"
+                    )
+                ):
                     continue
                 line = LineString(candidates[i].points)
-                if any(
+                near_direct = any(
                     line.distance(anchor) <= options.label_distance
                     for anchor in ink_anchors
-                ):
+                )
+                near_gap = any(
+                    line.distance(point) <= options.label_distance
+                    for point in gap_points
+                )
+                if current.reason == "provisional label bridge" and not near_gap:
+                    continue
+                if near_direct or near_gap:
                     # Even unaccepted OCR (unknown sign, conflicting candidates,
                     # no unique text bridge) is unresolved direct evidence.
                     full_assignments[i] = LabelAssignment(
                         None,
                         0.0,
                         "unassigned",
-                        "nearby unresolved direct label evidence"
+                        (
+                            "nearby unresolved gap evidence"
+                            if near_gap
+                            else "nearby unresolved direct label evidence"
+                        )
                         if i in accepted_set
                         else "semantic_review_direct_evidence",
                     )
                     blocked_count += 1
+                    gap_blocked_count += int(near_gap)
             report["hachure_blocked_nearby_label_count"] = blocked_count
+            if options.gap_ocr_review:
+                report["gap_ocr_review"]["hachure_blocked_nearby_gap_count"] = (
+                    gap_blocked_count
+                )
         inferred = infer_hachure_values(
             candidates,
             full_assignments,
@@ -1292,6 +1453,161 @@ def digitize_raster(
                 unmasked_path, unmasked_features, crs=crs if referenced else None
             )
             report["unmasked_audit_layer"] = str(unmasked_path)
+        if options.gap_ocr_review:
+            gap_path = output_path.with_suffix(".gap_ocr_review.csv")
+            unmasked_fp = layer_fingerprint(unmasked_path)
+            coordinate_space = "working_pixel_centers_x_col_y_row"
+            calibration_state = (
+                "configured_range_and_step"
+                if options.label_range is not None and options.label_step is not None
+                else "unverified_physical_calibration"
+            )
+            report["gap_ocr_review"].update(
+                unmasked_fingerprint=unmasked_fp,
+                coordinate_space=coordinate_space,
+                working_width=raster.width,
+                working_height=raster.height,
+                rectified=report["rectified"],
+                resampled=report["resampled"],
+                calibration_state=calibration_state,
+            )
+            gap_fields = (
+                "proposal_index",
+                "source_raster",
+                "unmasked_fingerprint",
+                "coordinate_space",
+                "working_width",
+                "working_height",
+                "calibration_state",
+                "center_xy_px",
+                "unmasked_path_index_a",
+                "unmasked_path_index_b",
+                "unmasked_Id_a",
+                "unmasked_Id_b",
+                "endpoint_a_px",
+                "endpoint_b_px",
+                "crop_bbox_px",
+                "geometry_score",
+                "tangent_alignment",
+                "gap_length_px",
+                "glyph_score",
+                "status",
+                "raw_text",
+                "raw_status",
+                "candidate_value",
+                "magnitude",
+                "sign_state",
+                "candidate_confidence",
+                "candidate_source",
+                "readings_json",
+                "review_only",
+            )
+            unmasked_ids = {
+                i: j
+                for j, i in enumerate(
+                    (i for i, c in enumerate(unmasked_contours) if len(c.points) >= 2),
+                    1,
+                )
+            }
+            with gap_path.open("w", encoding="utf-8-sig", newline="") as stream:
+                writer = csv.DictWriter(stream, fieldnames=gap_fields)
+                writer.writeheader()
+                for i, proposal in enumerate(
+                    gap_result.proposals if gap_result is not None else []
+                ):
+                    anchor = proposal.anchor
+                    unknown = anchor is not None and anchor.source in {
+                        "ocr_unsigned",
+                        "rapid_ocr_unsigned",
+                    }
+                    center = (
+                        (anchor.x, anchor.y)
+                        if anchor is not None
+                        else getattr(proposal, "conflict_center", None)
+                    )
+                    if center is None:
+                        center = tuple(
+                            float(v)
+                            for v in np.asarray(proposal.endpoints, dtype=float).mean(
+                                axis=0
+                            )
+                        )
+                    conflict_radius = max(
+                        8,
+                        float(
+                            np.clip(max(raster.width, raster.height) * 0.0042, 12, 24)
+                        )
+                        * 0.8,
+                    )
+                    conflict = proposal.status.startswith("conflicting") or any(
+                        math.hypot(
+                            center[0] - record["center_xy"][0],
+                            center[1] - record["center_xy"][1],
+                        )
+                        <= conflict_radius
+                        for record in gap_conflict_records
+                    )
+                    writer.writerow(
+                        {
+                            "proposal_index": i,
+                            "source_raster": input_path.name,
+                            "unmasked_fingerprint": unmasked_fp,
+                            "coordinate_space": coordinate_space,
+                            "working_width": raster.width,
+                            "working_height": raster.height,
+                            "calibration_state": calibration_state,
+                            "center_xy_px": json.dumps(center),
+                            "unmasked_path_index_a": proposal.path_indices[0],
+                            "unmasked_path_index_b": proposal.path_indices[1],
+                            "unmasked_Id_a": unmasked_ids.get(proposal.path_indices[0]),
+                            "unmasked_Id_b": unmasked_ids.get(proposal.path_indices[1]),
+                            "endpoint_a_px": json.dumps(proposal.endpoints[0]),
+                            "endpoint_b_px": json.dumps(proposal.endpoints[1]),
+                            "crop_bbox_px": json.dumps(proposal.crop_bbox),
+                            "geometry_score": proposal.geometry_score,
+                            "tangent_alignment": proposal.tangent_alignment,
+                            "gap_length_px": proposal.gap_length_px,
+                            "glyph_score": proposal.glyph_score,
+                            "status": "conflicting_nearby_gap_proposal"
+                            if conflict
+                            and not proposal.status.startswith("conflicting")
+                            else proposal.status,
+                            "raw_status": proposal.status,
+                            "raw_text": anchor.text if anchor else None,
+                            "candidate_value": anchor.value
+                            if anchor
+                            and not unknown
+                            and not conflict
+                            and calibration_state == "configured_range_and_step"
+                            else None,
+                            "magnitude": abs(anchor.value)
+                            if anchor and not conflict
+                            else None,
+                            "sign_state": "conflict"
+                            if conflict
+                            else "unknown"
+                            if unknown
+                            else (
+                                "ocr_explicit_sign"
+                                if anchor.text
+                                and anchor.text.lstrip().startswith(
+                                    ("+", "-", "−", "–")
+                                )
+                                else "configured_sheet_sign"
+                            )
+                            if anchor
+                            else "unresolved",
+                            "candidate_confidence": anchor.confidence
+                            if anchor
+                            else None,
+                            "candidate_source": anchor.source if anchor else None,
+                            "readings_json": json.dumps(
+                                proposal.readings, ensure_ascii=False
+                            ),
+                            "review_only": True,
+                        }
+                    )
+            report["gap_ocr_review"]["csv"] = str(gap_path)
     if options.export_anchors:
         path = output_path.with_suffix(".anchors.csv")
         with path.open("w", encoding="utf-8-sig", newline="") as file:

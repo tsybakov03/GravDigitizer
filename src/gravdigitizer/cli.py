@@ -104,6 +104,11 @@ def _build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="experimental OCR-supported glyph removal/reconnection; requires --gravity-review",
     )
+    c.add_argument(
+        "--gap-ocr-review",
+        action="store_true",
+        help="experimental gap-first local RapidOCR proposals in separate review CSV; never changes geometry or writes Z",
+    )
     h = d.add_argument_group("optional local hydrographic comparison")
     h.add_argument(
         "--hydro-layer",
@@ -424,6 +429,7 @@ def _manifest_entries(path, files, options):
         "gravity_review",
         "gravity_threshold",
         "remove_label_text",
+        "gap_ocr_review",
         "hachure_convention",
         "hachure_tick_px",
         "hachure_corridor_px",
@@ -543,7 +549,12 @@ def _manifest_entries(path, files, options):
                     f"max_dimension for {name} must be a nonnegative integer or null (native)"
                 )
             overrides["max_dimension"] = value or None
-        for field in ("gravity_review", "remove_label_text", "hydro_georef_verified"):
+        for field in (
+            "gravity_review",
+            "remove_label_text",
+            "hydro_georef_verified",
+            "gap_ocr_review",
+        ):
             if field in overrides and type(overrides[field]) is not bool:
                 raise ValueError(f"{field} must be true or false for {name}")
         if "gravity_threshold" in overrides:
@@ -621,6 +632,16 @@ def _manifest_entries(path, files, options):
             or sheet.hydro_metric_crs
         ):
             raise ValueError(f"Hydrographic options require hydro_layer for {name}")
+        if sheet.gap_ocr_review and (
+            not sheet.gravity_review
+            or not sheet.remove_label_text
+            or not sheet.use_ocr
+            or sheet.ocr_engine != "rapid"
+            or sheet.labels_file is not None
+        ):
+            raise ValueError(
+                f"gap_ocr_review requires gravity_review, remove_label_text and local rapid OCR for {name}"
+            )
         if sheet.remove_label_text and not sheet.gravity_review:
             raise ValueError(f"remove_label_text requires gravity_review for {name}")
         if sheet.hachure_convention is not None and (
@@ -705,6 +726,16 @@ def _digitize(args):
             or len(set(args.hydro_layer_name)) != len(args.hydro_layer_name)
         ):
             raise ValueError("--hydro-layer-name values must be nonempty and unique")
+        if args.gap_ocr_review and (
+            not args.gravity_review
+            or not args.remove_label_text
+            or args.no_ocr
+            or args.ocr_engine != "rapid"
+            or args.labels is not None
+        ):
+            raise ValueError(
+                "--gap-ocr-review requires --gravity-review --remove-label-text --ocr-engine rapid and no --labels/--no-ocr"
+            )
         if args.remove_label_text and not args.gravity_review:
             raise ValueError("--remove-label-text requires --gravity-review")
         if args.hachure_convention is not None and (
@@ -767,6 +798,7 @@ def _digitize(args):
             gravity_review=args.gravity_review,
             gravity_threshold=args.gravity_threshold,
             remove_label_text=args.remove_label_text,
+            gap_ocr_review=args.gap_ocr_review,
             hydro_layer=args.hydro_layer,
             hydro_layer_names=tuple(args.hydro_layer_name)
             if args.hydro_layer_name

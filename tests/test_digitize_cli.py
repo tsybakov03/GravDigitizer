@@ -1348,6 +1348,142 @@ def test_signed_ocr_bridge_and_rapid_review_value_on_same_geometry(
     )
     assert not any(row["candidate_value"] for row in signed_rows)
 
+    from gravdigitizer import gap_ocr
+    from gravdigitizer.gap_ocr import GapOCRProposal, GapOCRResult
+
+    def proposals(image, candidates, **kwargs):
+        # Distinct unmasked path geometry is available, but new proposals
+        # must not influence the already finalized masked trace.
+        assert len(candidates) >= 2
+        old = kwargs["existing_anchors"]
+        assert len(old) == 1
+        conflict = LabelAnchor(304, 203.5, -39.5, 0.95, "rapid_ocr_review", "-395")
+        added = LabelAnchor(150, 270, 37.5, 0.97, "rapid_ocr_unsigned", "375")
+
+        def proposal(anchor, status):
+            return GapOCRProposal(
+                (0, 1),
+                ((257.0, 204.0), (352.0, 204.0)),
+                0.93,
+                0.98,
+                95.0,
+                0.94,
+                (2, 3),
+                (240, 190, 360, 220),
+                ((anchor.text, anchor.confidence, "test"),),
+                anchor,
+                status,
+            )
+
+        return GapOCRResult(
+            [*old, added],
+            [
+                proposal(conflict, "conflicting_existing_anchor"),
+                proposal(added, "added_review_candidate"),
+                GapOCRProposal(
+                    (0, 1),
+                    ((257.0, 204.0), (352.0, 204.0)),
+                    0.93,
+                    0.98,
+                    95.0,
+                    0.94,
+                    (2, 3),
+                    (240, 190, 360, 220),
+                    (("+390", 0.98, "test"), ("385", 0.95, "test")),
+                    None,
+                    "conflicting_magnitudes",
+                ),
+            ],
+            {"new_anchors": 1, "conflicts": 2},
+        )
+
+    monkeypatch.setattr(gap_ocr, "propose_gap_review_anchors", proposals)
+    gap = tmp_path / "gap.gpkg"
+    assert (
+        main(
+            [
+                "digitize",
+                str(source),
+                "--output",
+                str(gap),
+                "--ocr-engine",
+                "rapid",
+                "--gap-ocr-review",
+                *flags,
+            ]
+        )
+        == 0
+    )
+    gap_report = _summary(gap)
+    assert gap_report["gap_ocr_review"]["conflicting_bridge_values_abstained"] == 1
+    assert gap_report["anchor_count"] == review["anchor_count"]
+    for suffix in (".gpkg", ".review.gpkg", ".unmasked.gpkg"):
+        a = gpd.read_file(rapid.with_suffix(suffix))
+        b = gpd.read_file(gap.with_suffix(suffix))
+        assert a.geometry.equals(b.geometry) and a.Z_mGal.equals(b.Z_mGal)
+    assert (
+        rapid.with_suffix(".textmask.png").read_bytes()
+        == gap.with_suffix(".textmask.png").read_bytes()
+    )
+    assert any(
+        row["provisional_label_evidence"]
+        and row["provisional_label_evidence"]["sign_state"] == "conflict"
+        and row["provisional_label_evidence"]["value"] is None
+        for row in gap_report["semantic_classifications"]
+    )
+    gap_csv = gap.with_suffix(".gap_ocr_review.csv")
+    with gap_csv.open(encoding="utf-8-sig", newline="") as stream:
+        gap_rows = list(csv.DictReader(stream))
+    assert len(gap_rows) == 3 and all(
+        r["review_only"] == "True" and not r["candidate_value"] for r in gap_rows
+    )
+    assert (
+        gap_rows[0]["sign_state"] == "conflict" and gap_rows[1]["magnitude"] == "37.5"
+    )
+    assert all(r["unmasked_Id_a"] and r["unmasked_Id_b"] for r in gap_rows)
+    from gravdigitizer.apply_values import layer_fingerprint
+
+    assert all(
+        r["unmasked_fingerprint"]
+        == layer_fingerprint(gap.with_suffix(".unmasked.gpkg"))
+        and r["coordinate_space"] == "working_pixel_centers_x_col_y_row"
+        for r in gap_rows
+    )
+    assert gap_rows[2]["sign_state"] == "conflict"
+    assert any(
+        len(row["provisional_label_evidence"].get("gap_ocr_conflicts", [])) == 2
+        for row in gap_report["semantic_classifications"]
+        if row["provisional_label_evidence"]
+    )
+    assert (
+        main(
+            [
+                "apply-values",
+                str(gap),
+                "--review",
+                str(gap_csv),
+                "--output",
+                str(tmp_path / "bad_apply.gpkg"),
+            ]
+        )
+        == 2
+    )
+    assert (
+        main(
+            [
+                "digitize",
+                str(source),
+                "--output",
+                str(tmp_path / "bad.gpkg"),
+                "--gap-ocr-review",
+                "--ocr-engine",
+                "rapid",
+                "--allow-pixel",
+            ]
+        )
+        == 2
+    )
+
 
 def test_provisional_hachure_suggestion_csv_remains_null_z(tmp_path, monkeypatch):
     import csv
@@ -1442,6 +1578,69 @@ def test_provisional_hachure_suggestion_csv_remains_null_z(tmp_path, monkeypatch
     assert suggestion["candidate_value"] == "-39.0"
     assert suggestion["candidate_review_only"] == "True" and not suggestion["Z_mGal"]
     assert suggestion["hachure_parent_index"] == "0"
+    from gravdigitizer import gap_ocr, rapid_ocr
+    from gravdigitizer.gap_ocr import GapOCRProposal, GapOCRResult
+    from gravdigitizer.labels import LabelAnchor
+
+    monkeypatch.setattr(
+        rapid_ocr, "detect_rapid_review_anchors", lambda *args, **kwargs: []
+    )
+    unresolved = LabelAnchor(100, 70, -37.5, 0.95, "rapid_ocr_review", "-375")
+    proposed = GapOCRProposal(
+        (0, 1),
+        ((98.0, 65.0), (102.0, 75.0)),
+        0.93,
+        0.98,
+        10.0,
+        0.94,
+        (2, 3),
+        (90, 60, 110, 80),
+        (("-375", 0.95, "test"),),
+        unresolved,
+        "added_review_candidate",
+    )
+    monkeypatch.setattr(
+        gap_ocr,
+        "propose_gap_review_anchors",
+        lambda *args, **kwargs: GapOCRResult(
+            [unresolved], [proposed], {"new_anchors": 1}
+        ),
+    )
+    blocked = tmp_path / "blocked.gpkg"
+    assert (
+        main(
+            [
+                "digitize",
+                str(source),
+                "--output",
+                str(blocked),
+                "--gravity-review",
+                "--remove-label-text",
+                "--ocr-engine",
+                "rapid",
+                "--gap-ocr-review",
+                "--label-step",
+                ".5",
+                "--hachure-convention",
+                "decrease",
+            ]
+        )
+        == 0
+    )
+    blocked_report = _summary(blocked)
+    assert blocked_report["hachure_review_suggestion_count"] == 0
+    assert blocked_report["gap_ocr_review"]["hachure_blocked_nearby_gap_count"] >= 1
+    assert gpd.read_file(blocked).Z_mGal.isna().all()
+    with blocked.with_suffix(".gap_ocr_review.csv").open(
+        encoding="utf-8-sig", newline=""
+    ) as stream:
+        row = next(csv.DictReader(stream))
+    assert (
+        row["raw_text"] == "-375"
+        and row["magnitude"] == "37.5"
+        and not row["candidate_value"]
+    )
+    assert row["calibration_state"] == "unverified_physical_calibration"
 
 
 def test_rejected_descendant_direct_evidence_blocks_hachure_assignment(
