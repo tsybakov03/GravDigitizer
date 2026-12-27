@@ -206,6 +206,24 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     merge.add_argument("--max-angle-deg", type=float, default=25.0)
     merge.add_argument("--overwrite", action="store_true")
+    clip_vector = sub.add_parser(
+        "clip",
+        help="clip one sheet to an independently verified map-frame polygon",
+    )
+    clip_vector.add_argument("vector", type=Path, help="input Shapefile/GeoPackage")
+    clip_vector.add_argument(
+        "--polygon",
+        type=Path,
+        required=True,
+        help="JSON coordinate ring or GeoJSON Polygon/MultiPolygon",
+    )
+    clip_vector.add_argument("--polygon-crs", required=True, help="verified frame CRS")
+    clip_vector.add_argument(
+        "--output", type=Path, required=True, help="new Shapefile/GeoPackage"
+    )
+    clip_vector.add_argument(
+        "--report", type=Path, help="JSON mapping report (default: output.clip.json)"
+    )
     qc = sub.add_parser(
         "qc",
         help="read-only geometry/schema/quality audit; flags are review suggestions",
@@ -808,6 +826,73 @@ def _merge(args):
         return 2
 
 
+def _clip(args):
+    import json
+
+    from shapely.errors import ShapelyError
+    from shapely.geometry import Polygon, shape
+
+    from gravdigitizer.clip import clip_contours
+    from gravdigitizer.pipeline import write_report
+
+    try:
+        if not args.vector.is_file():
+            raise FileNotFoundError(args.vector)
+        raw = json.loads(args.polygon.read_text(encoding="utf-8-sig"))
+        polygon = (
+            shape(raw.get("geometry", raw)) if isinstance(raw, dict) else Polygon(raw)
+        )
+        if (
+            polygon.geom_type not in {"Polygon", "MultiPolygon"}
+            or polygon.is_empty
+            or not polygon.is_valid
+            or polygon.area <= 0
+        ):
+            raise ValueError("Invalid frame polygon")
+        report = args.report or args.output.with_suffix(".clip.json")
+        if report.suffix.lower() != ".json":
+            raise ValueError("Clip report must end in .json")
+        protected = {
+            args.vector.resolve(),
+            args.polygon.resolve(),
+            args.vector.with_suffix(".provenance.json").resolve(),
+            args.output.resolve(),
+            args.output.with_suffix(".provenance.json").resolve(),
+        }
+        if report.resolve() in protected:
+            raise ValueError(
+                "Clip report would overwrite an input, vector or provenance"
+            )
+        if report.exists():
+            raise FileExistsError(
+                f"Clip report exists: {report}; choose a new output/report"
+            )
+        if args.output.resolve() == args.polygon.resolve():
+            raise ValueError("Clip output would overwrite the frame polygon")
+        result = clip_contours(
+            args.vector, args.output, polygon, polygon_crs=args.polygon_crs
+        )
+        result["polygon_file"] = str(args.polygon)
+        write_report(report, result)
+        print(
+            json.dumps(
+                {"output": str(args.output), "report": str(report)}, ensure_ascii=False
+            )
+        )
+        return 0
+    except (
+        OSError,
+        ValueError,
+        TypeError,
+        RuntimeError,
+        KeyError,
+        IndexError,
+        ShapelyError,
+    ) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 2
+
+
 def _qc(args):
     import json
 
@@ -892,4 +977,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _merge(args)
     if args.command == "qc":
         return _qc(args)
+    if args.command == "clip":
+        return _clip(args)
     return _evaluate(args)

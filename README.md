@@ -118,6 +118,21 @@ A digitize-manifest object may also supply **per-sheet verified geographic contr
 
 Control paths are resolved relative to this manifest; inline/file GCPs undergo the same finite/non-collinear validation. The report records control source/count, working dimensions, requested ROI and size limit, and georeference provenance. Always verify the original map’s printed datum/projection, control locations and independent check points before trusting the resulting coordinates.
 
+### Clip candidates to the independently verified map frame
+
+Blank margins and neighboring-sheet ink can create misleading seam overlaps. Before merging, optionally clip each candidate layer to its **own original printed map frame**, with an explicitly verified polygon CRS. Do not derive the polygon from a comparison/reference vector to manufacture an accuracy score. Use a JSON coordinate ring or a GeoJSON Polygon/MultiPolygon (the following is only a synthetic coordinate example):
+
+```json
+[[500000, 7000000], [501600, 7000000], [501600, 6998600], [500000, 6998600]]
+```
+
+```text
+gravdigitizer clip output/sheets/sheet_a.tif.shp --polygon controls/sheet_a_frame.json --polygon-crs EPSG:32650 --output output/clipped/sheet_a.shp --report output/clipped/sheet_a_clip.json
+gravdigitizer merge output/clipped/sheet_a.shp output/clipped/sheet_b.shp --output output/merged.shp --crs EPSG:28420
+```
+
+The clip writes a new vector layer, keeps physical/unknown anomaly values and other attributes, generates unique child IDs with `ParentId`/`Part`, and records the mapping and clipping statistics in JSON (default `output.clip.json`). It will not overwrite source layers, supplied polygons, or existing outputs/reports. Check both resulting sheet edges before merge; clipping cannot repair an erroneous georeferencing transformation or validate anomaly labels.
+
 ### Read-only quality audit
 
 ```text

@@ -938,3 +938,74 @@ def test_manifest_can_choose_rapid_for_only_one_sheet(tmp_path, monkeypatch):
         )
         == 2
     )
+
+
+def test_clip_frame_cli_preserves_input_and_reports_mapping(tmp_path):
+    from shapely.geometry import LineString
+
+    source = tmp_path / "sheet.gpkg"
+    gpd.GeoDataFrame(
+        {"Id": [1, 2, 3], "Z_mGal": [-38.5, None, -40.0]},
+        geometry=[
+            LineString([(-4, 4), (14, 4)]),
+            LineString([(2, 6), (8, 6)]),
+            LineString([(-5, 15), (15, 15)]),
+        ],
+        crs="EPSG:32650",
+    ).to_file(source, driver="GPKG", index=False)
+    original = source.read_bytes()
+    polygon = tmp_path / "frame.json"
+    polygon.write_text(json.dumps([[0, 0], [10, 0], [10, 10], [0, 10]]))
+    output = tmp_path / "clip.gpkg"
+    report = tmp_path / "mapping.json"
+    args = [
+        "clip",
+        str(source),
+        "--polygon",
+        str(polygon),
+        "--polygon-crs",
+        "EPSG:32650",
+        "--output",
+        str(output),
+        "--report",
+        str(report),
+    ]
+    assert main(args) == 0
+    assert source.read_bytes() == original
+    assert report.is_file()
+    clipped = gpd.read_file(output)
+    assert len(clipped) == 2
+    assert clipped.crs.to_epsg() == 32650
+    assert clipped.geometry.length.sum() == 16
+    assert clipped.Z_mGal.isna().sum() == 1
+    assert -38.5 in clipped.Z_mGal.tolist()
+    assert {"ParentId", "Part"} <= set(clipped.columns)
+    assert main(args) == 2  # no overwrite of existing generated output/report
+    assert source.read_bytes() == original
+    protected = [
+        "clip",
+        str(source),
+        "--polygon",
+        str(polygon),
+        "--polygon-crs",
+        "EPSG:32650",
+        "--output",
+        str(tmp_path / "other.gpkg"),
+        "--report",
+        str(polygon),
+    ]
+    assert main(protected) == 2
+    assert not (tmp_path / "other.gpkg").exists()
+    assert source.read_bytes() == original
+    same = [
+        "clip",
+        str(source),
+        "--polygon",
+        str(polygon),
+        "--polygon-crs",
+        "EPSG:32650",
+        "--output",
+        str(source),
+    ]
+    assert main(same) == 2
+    assert source.read_bytes() == original
