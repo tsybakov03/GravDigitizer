@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import datetime as dt
 import hashlib
 import io
@@ -41,6 +42,21 @@ from gravdigitizer.profile_review import _native_raster, _paths_and_report
 from gravdigitizer.restore_gaps import file_hash, geometry_hash
 
 SCHEMA = 1
+SESSION_FEEDBACK_SCHEMA = 2
+EXPORT_FEEDBACK_SCHEMA = 2
+FEEDBACK_SCHEMA = 1
+REJECTION_CLASSES = frozenset(
+    {
+        "hydro_solid",
+        "dashed_topo_or_hydro",
+        "profile_grid",
+        "text",
+        "other",
+        "mixed",
+        "unknown",
+    }
+)
+_FEEDBACK_UNSET = object()
 STATES = {"pending", "confirmed", "rejected", "deferred"}
 MODES = {
     "confirmed": "confirmed_assisted",
@@ -829,15 +845,19 @@ class ReviewSession:
                 self.closed = True
                 self.lock_path.rmdir()
 
-    def _record_ok(self, key, record):
+    def _record_ok(self, key, record, *, schema, revision):
         c = self.job.candidates.get(key)
         require(
             c is not None and not c["blocked"], "Unknown or blocked review candidate"
         )
+        base = {"state", "geometry_sha256", "value_verified", "updated_utc"}
+        extended = base | {"rejection_class", "feedback_revision"}
         require(
             isinstance(record, dict)
-            and set(record)
-            == {"state", "geometry_sha256", "value_verified", "updated_utc"}
+            and (
+                set(record) == base
+                or (schema == SESSION_FEEDBACK_SCHEMA and set(record) == extended)
+            )
             and type(record["state"]) is str
             and record["state"] in STATES - {"pending"}
             and record["geometry_sha256"] == c["geometry_sha256"]
@@ -850,6 +870,15 @@ class ReviewSession:
             ),
             "Invalid or stale review decision/value verification",
         )
+        if set(record) == extended:
+            require(
+                record["state"] == "rejected"
+                and type(record["rejection_class"]) is str
+                and record["rejection_class"] in REJECTION_CLASSES
+                and type(record["feedback_revision"]) is int
+                and 0 < record["feedback_revision"] <= revision,
+                "Invalid or stale whole-candidate rejection feedback",
+            )
 
     def _validate(self, state):
         require(
@@ -865,7 +894,7 @@ class ReviewSession:
                 "history",
             }
             and type(state["schema"]) is int
-            and state["schema"] == SCHEMA
+            and state["schema"] in {SCHEMA, SESSION_FEEDBACK_SCHEMA}
             and state["mode"] == "assisted_review_only"
             and state["binding"] == self.job.binding
             and state["binding_sha256"] == self.job.binding_hash
@@ -877,7 +906,9 @@ class ReviewSession:
             "Stale or invalid review session/source binding",
         )
         for key, record in state["decisions"].items():
-            self._record_ok(key, record)
+            self._record_ok(
+                key, record, schema=state["schema"], revision=state["revision"]
+            )
         reverse = dict(state["decisions"])
         for event in reversed(state["history"]):
             require(
@@ -889,7 +920,9 @@ class ReviewSession:
             key = event["key"]
             for record in (event["before"], event["after"]):
                 if record is not None:
-                    self._record_ok(key, record)
+                    self._record_ok(
+                        key, record, schema=state["schema"], revision=state["revision"]
+                    )
             require(
                 not self.job.candidates[key]["blocked"]
                 and event["before"] != event["after"]
@@ -952,7 +985,9 @@ class ReviewSession:
             "Stale browser revision; reload before editing",
         )
 
-    def decide(self, *, revision, key, state, value_verified):
+    def decide(
+        self, *, revision, key, state, value_verified, rejection_class=_FEEDBACK_UNSET
+    ):
         with self.mutex:
             self._revision(revision)
             require(
@@ -972,10 +1007,23 @@ class ReviewSession:
             )
             self.job.recheck_sheet(candidate["sheet"])
             before = self.state["decisions"].get(key)
+            prior_class = before.get("rejection_class") if before else None
+            if rejection_class is _FEEDBACK_UNSET:
+                rejection_class = prior_class if state == "rejected" else None
+            require(
+                rejection_class is None
+                or (
+                    state == "rejected"
+                    and type(rejection_class) is str
+                    and rejection_class in REJECTION_CLASSES
+                ),
+                "Only rejected candidates may have optional rejection feedback from the fixed list",
+            )
             if (before is None and state == "pending") or (
                 before is not None
                 and before["state"] == state
                 and before["value_verified"] == value_verified
+                and prior_class == rejection_class
             ):
                 return self.public_state()
             after = (
@@ -988,6 +1036,10 @@ class ReviewSession:
                     "updated_utc": _now(),
                 }
             )
+            if rejection_class is not None:
+                after.update(
+                    rejection_class=rejection_class, feedback_revision=revision + 1
+                )
             decisions = dict(self.state["decisions"])
             if after is None:
                 decisions.pop(key, None)
@@ -999,6 +1051,9 @@ class ReviewSession:
             self._save(
                 {
                     **self.state,
+                    "schema": SESSION_FEEDBACK_SCHEMA
+                    if rejection_class is not None
+                    else self.state["schema"],
                     "decisions": decisions,
                     "history": history,
                     "revision": revision + 1,
@@ -1067,6 +1122,121 @@ class ReviewSession:
 
 def _cell_equal(a, b):
     return (pd.isna(a) and pd.isna(b)) or (not pd.isna(a) and not pd.isna(b) and a == b)
+
+
+def _write_feedback(job, state, stage):
+    """Export only current rejected whole-candidate operator feedback; never pixel labels."""
+    fields = (
+        "key",
+        "sheet",
+        "layer",
+        "id",
+        "geometry_sha256",
+        "decision_state",
+        "rejection_class",
+        "feedback_revision",
+        "review_revision",
+        "manifest_sha256",
+        "binding_sha256",
+        "state_sha256",
+        "raw_sha256",
+        "report_sha256",
+        "original_vector_sha256",
+        "active_vector_sha256",
+        "label_scope",
+        "pixel_truth",
+        "automatic_training_allowed",
+        "future_independent_validation_candidate",
+        "feedback_status",
+    )
+    state_hash = _hash(state)
+    records = []
+    for key, decision in sorted(state["decisions"].items()):
+        if decision["state"] != "rejected":
+            continue
+        c = job.candidates[key]
+        sheet = job.sheets[c["sheet"]]
+        hashes = sheet.binding["sha256"]
+        original = hashes[c["layer"]]
+        active = (
+            sheet.binding["draft_outputs"].get("main.gpkg", original)
+            if c["layer"] == "main"
+            else original
+        )
+        label = decision.get("rejection_class")
+        concrete = label is not None and label not in {"mixed", "unknown"}
+        records.append(
+            dict(
+                zip(
+                    fields,
+                    (
+                        key,
+                        c["sheet"],
+                        c["layer"],
+                        c["id"],
+                        c["geometry_sha256"],
+                        "rejected",
+                        label,
+                        decision.get("feedback_revision"),
+                        state["revision"],
+                        job.manifest_hash,
+                        job.binding_hash,
+                        state_hash,
+                        hashes["raw"],
+                        hashes["report"],
+                        original,
+                        active,
+                        "whole_original_candidate",
+                        False,
+                        False,
+                        concrete,
+                        "unclassified"
+                        if label is None
+                        else "needs_independent_validation"
+                        if concrete
+                        else "excluded_ambiguous",
+                    ),
+                    strict=True,
+                )
+            )
+        )
+    csv_path = stage / "review_feedback.csv"
+    with csv_path.open("x", encoding="utf-8-sig", newline="") as handle:
+        writer = csv.DictWriter(handle, fieldnames=fields)
+        writer.writeheader()
+        writer.writerows(records)
+        handle.flush()
+        os.fsync(handle.fileno())
+    csv_sha = file_hash(csv_path)
+    json_path = stage / "review_feedback.json"
+    manifest = {
+        "schema": FEEDBACK_SCHEMA,
+        "mode": "operator_candidate_feedback_review_only",
+        "manifest_sha256": job.manifest_hash,
+        "binding_sha256": job.binding_hash,
+        "state_sha256": state_hash,
+        "review_revision": state["revision"],
+        "scope": "whole_original_candidate",
+        "automatic_training_allowed": False,
+        "pixel_truth": False,
+        "records": records,
+        "csv": {"path": csv_path.name, "sha256": csv_sha},
+        "note": "Optional rejection reasons describe a whole reviewed candidate, not labels for its pixels. No automated training, contour removal, or value inference. Mixed, unknown and unclassified are excluded from future training-label candidates. Other classes still need independent validation; dashed_topo_or_hydro is a broad nuisance label, not a verified river subclass. Null/empty CSV means no class selected.",
+    }
+    with json_path.open("xb") as handle:
+        handle.write(_json(manifest))
+        handle.flush()
+        os.fsync(handle.fileno())
+    return {
+        "schema": FEEDBACK_SCHEMA,
+        "json": {"path": json_path.name, "sha256": file_hash(json_path)},
+        "csv": {"path": csv_path.name, "sha256": csv_sha},
+        "records": len(records),
+        "independent_validation_candidates": sum(
+            r["future_independent_validation_candidate"] for r in records
+        ),
+        "automatic_training_allowed": False,
+    }
 
 
 def _write_export(job, state, stage):
@@ -1158,8 +1328,9 @@ def _write_export(job, state, stage):
     require(
         sum(counts.values()) == len(job.candidates), "Review export lost candidates"
     )
+    feedback = _write_feedback(job, state, stage)
     manifest = {
-        "schema": SCHEMA,
+        "schema": EXPORT_FEEDBACK_SCHEMA,
         "mode": "assisted_review_only",
         "automatic": False,
         "scientific_certification": False,
@@ -1170,6 +1341,7 @@ def _write_export(job, state, stage):
         "created_utc": _now(),
         "counts": counts,
         "files": files,
+        "feedback": feedback,
         "features": provenance,
         "note": "Confirmed is assisted geometry review, not an automatic or scientific certification. No value or coordinate was edited. Deferred is pending. Unknown Z remains NULL; auto draft Z remains unverified unless explicitly confirmed.",
     }
@@ -1185,7 +1357,10 @@ class ReviewServer(ThreadingHTTPServer):
     allow_reuse_address = False
 
     def __init__(self, session):
+        from gravdigitizer.review_transect_adapter import ReviewTransectAdapter
+
         self.session = session
+        self.transect = ReviewTransectAdapter(session)
         self.token = secrets.token_urlsafe(32)
         super().__init__(("127.0.0.1", 0), ReviewHandler)
         self.host = f"127.0.0.1:{self.server_port}"
@@ -1307,17 +1482,26 @@ class ReviewHandler(BaseHTTPRequestHandler):
         try:
             body = self._body()
             session = self.server.session
-            if route == "api/decision" and set(body) == {
-                "revision",
-                "key",
-                "state",
-                "value_verified",
-            }:
+            if route == "api/decision" and set(body) in (
+                {"revision", "key", "state", "value_verified"},
+                {"revision", "key", "state", "value_verified", "rejection_class"},
+            ):
                 self._send(200, session.decide(**body))
             elif route == "api/undo" and set(body) == {"revision"}:
                 self._send(200, session.undo(**body))
             elif route == "api/export" and set(body) == {"revision"}:
                 self._send(200, session.export(**body))
+            elif route == "api/transect/context" and set(body) == {
+                "sheet",
+                "revision",
+                "binding",
+                "display_grid",
+            }:
+                self._send(200, self.server.transect.context(**body))
+            elif route == "api/transect/preview":
+                self._send(200, self.server.transect.preview(body))
+            elif route == "api/transect/export":
+                self._send(200, self.server.transect.export(body))
             elif route == "api/close" and set(body) == {"revision"}:
                 with session.mutex:
                     session._revision(body["revision"])
