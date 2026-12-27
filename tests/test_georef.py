@@ -10,6 +10,7 @@ from PIL import Image
 from rasterio.crs import CRS
 
 from gravdigitizer.georef import (
+    _sidecar,
     discover_rasters,
     load_raster,
     read_georeference,
@@ -83,6 +84,26 @@ def test_worldfile_rotation_and_crs_assignment(tmp_path):
     bound = read_georeference(p, crs="EPSG:28420")
     assert bound.status == "georeferenced"
     assert any("explicitly assigned" in note for note in bound.warnings)
+
+
+def test_sidecar_preserves_actual_case_and_candidate_precedence(tmp_path):
+    p = tmp_path / "scan.PNG"
+    first = tmp_path / "scan.PGW"
+    second = tmp_path / "scan.pngw"
+    first.touch()
+    second.touch()
+    assert _sidecar(p, ["scan.pgw", "scan.pngw"]).name == "scan.PGW"
+
+
+def test_sidecar_does_not_choose_ambiguous_case_variant(tmp_path):
+    p = tmp_path / "scan.PNG"
+    (tmp_path / "scan.PGW").touch()
+    (tmp_path / "scan.Pgw").touch()
+    variants = [f for f in tmp_path.iterdir() if f.name.casefold() == "scan.pgw"]
+    if len(variants) < 2:
+        pytest.skip("Filesystem cannot contain distinct case-only variants")
+    assert _sidecar(p, ["scan.pgw"]) is None
+    assert _sidecar(p, ["scan.PGW"]).name == "scan.PGW"
 
 
 def test_pam_crs_with_worldfile(tmp_path):
@@ -247,9 +268,16 @@ def test_original_pixel_reader_preserves_source_dimensions(tmp_path):
 def test_gcp_bounds_use_original_dimensions_not_preview(tmp_path):
     p = tmp_path / "image.png"
     Image.fromarray(np.full((20, 40), 255, dtype=np.uint8)).save(p)
-    points = [(0, 0, 500000, 7000000), (39.5, 0, 500390, 7000000),
-              (0, 19.5, 500000, 6999810)]
+    points = [
+        (0, 0, 500000, 7000000),
+        (39.5, 0, 500390, 7000000),
+        (0, 19.5, 500000, 6999810),
+    ]
     assert load_raster(p, gcps=points, crs=28420, max_dimension=10).georeferenced
     with pytest.raises(ValueError, match="outside original raster bounds"):
-        load_raster(p, gcps=[points[0], (40, 0, 500400, 7000000), points[2]],
-                    crs=28420, max_dimension=10)
+        load_raster(
+            p,
+            gcps=[points[0], (40, 0, 500400, 7000000), points[2]],
+            crs=28420,
+            max_dimension=10,
+        )

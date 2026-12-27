@@ -130,11 +130,14 @@ def _sidecar(path, names):
     except OSError:
         return None
     for name in names:
-        exact = path.parent / name
-        if exact.is_file():
+        # Match the directory entries themselves: on a case-insensitive
+        # filesystem, a constructed path may exist with different casing
+        # from the real filename and would misreport source provenance.
+        exact = next((p for p in children if p.name == name and p.is_file()), None)
+        if exact is not None:
             return exact
         folded = [
-            p for p in children if p.is_file() and p.name.casefold() == name.casefold()
+            p for p in children if p.name.casefold() == name.casefold() and p.is_file()
         ]
         if len(folded) == 1:
             return folded[0]
@@ -819,8 +822,9 @@ def load_raster(
         # Half-pixel outer edges are representable when a user clicks a frame.
         cols, rows = np.asarray(gcps, dtype=float)[:, :2].T
         ow, oh = original
-        if ((cols < -0.5) | (cols > ow - 0.5) |
-                (rows < -0.5) | (rows > oh - 0.5)).any():
+        if (
+            (cols < -0.5) | (cols > ow - 0.5) | (rows < -0.5) | (rows > oh - 0.5)
+        ).any():
             raise ValueError(f"GCP lies outside original raster bounds ({ow}×{oh})")
     h, w = image.shape[:2]
     if (w, h) != original:
