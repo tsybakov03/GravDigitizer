@@ -22,8 +22,29 @@ def detect(gray, *, angle=None, padded_margin=8):
     _,ink=cv2.threshold(a,0,255,cv2.THRESH_BINARY_INV|cv2.THRESH_OTSU)
     _n,_lab,stat,_=cv2.connectedComponentsWithStats(ink,8)
     cc=[tuple(map(int,q)) for q in stat[1:] if q[4]>=2]
+    fragment_pairs={}
+    neighbors={i:set() for i in range(len(cc))}
+    for i,q in enumerate(cc):
+        for j in range(i+1,len(cc)):
+            z=cc[j]
+            upper,lower=(q,z) if q[1]<=z[1] else (z,q)
+            gap=lower[1]-(upper[1]+upper[3])
+            overlap=min(upper[0]+upper[2],lower[0]+lower[2])-max(upper[0],lower[0])
+            if gap<0 or gap>2 or overlap<.60*min(upper[2],lower[2]):continue
+            x=min(q[0],z[0]);y=min(q[1],z[1])
+            right=max(q[0]+q[2],z[0]+z[2]);bottom=max(q[1]+q[3],z[1]+z[3])
+            w=right-x;h=bottom-y;area=q[4]+z[4]
+            if h<7 or not .25<=w/h<=1.30 or area<.15*w*h:continue
+            fragment_pairs[(i,j)]=(x,y,w,h,area)
+            neighbors[i].add(j);neighbors[j].add(i)
+    merged=[];used=set()
+    for (i,j),bbox in fragment_pairs.items():
+        if len(neighbors[i])==1 and len(neighbors[j])==1:
+            merged.append({"bbox":bbox,"source_components":[cc[i],cc[j]]})
+            used.update((i,j))
     # Require exactly one compact plausible group of 3 tall glyphs.
-    tall=[q for q in cc if q[3]>=7 and .25<=q[2]/q[3]<=1.30 and q[4]>=.15*q[2]*q[3]]
+    tall=[q for i,q in enumerate(cc) if i not in used and q[3]>=7 and .25<=q[2]/q[3]<=1.30 and q[4]>=.15*q[2]*q[3]]
+    tall.extend(q["bbox"] for q in merged)
     groups=[]
     for group in combinations(tall,3):
         q=sorted(group)
@@ -35,11 +56,11 @@ def detect(gray, *, angle=None, padded_margin=8):
         if any(v< -1 or v>.70*h for v in gaps):continue
         if not (1.3*h<=q[-1][0]+q[-1][2]-q[0][0]<=3.4*h):continue
         groups.append((q,h,w))
-    if len(groups)!=1:return {'status':'abstain','reason':'nonunique/merged/fragmented digit components','groups':len(groups),'components':cc}
+    if len(groups)!=1:return {'status':'abstain','reason':'nonunique/merged/fragmented digit components','groups':len(groups),'components':cc,'merged_components':merged}
     digits,h,w=groups[0]; first=digits[0]
     # If other tall component close to the group, no reliable isolated token.
-    if any(q not in digits and q[0]<digits[-1][0]+digits[-1][2]+.5*h and q[0]+q[2]>first[0]-.9*h for q in tall):
-        return {'status':'abstain','reason':'additional nearby glyph','digits':digits,'components':cc}
+    if any(q not in digits and q[3]>=.72*h and q[0]<digits[-1][0]+digits[-1][2]+.5*h and q[0]+q[2]>first[0]-.9*h for q in tall):
+        return {'status':'abstain','reason':'additional nearby glyph','digits':digits,'components':cc,'merged_components':merged}
     valid=[]; questionable=[]; rejected=[]
     for x,y,bw,bh,ar in cc:
         q=(x,y,bw,bh,ar)
@@ -55,7 +76,7 @@ def detect(gray, *, angle=None, padded_margin=8):
         elif not (.32<=rel_y<=.70):reason='not at digit midline'
         if reason:rejected.append({'bbox':q,'reason':reason}); questionable.append(q)
         else:valid.append(q)
-    result={'digits':digits,'components':cc,'angle':angle,'candidate_dashes':valid,'rejected_leading_components':rejected}
+    result={'digits':digits,'components':cc,'merged_components':merged,'angle':angle,'candidate_dashes':valid,'rejected_leading_components':rejected}
     if len(valid)==1 and not questionable:
         return {'status':'minus_shape_evidence','reason':'unique detached narrow leading midline stroke','dash':valid[0],**result}
     return {'status':'abstain','reason':'no unique unambiguous leading dash','dash':None,**result}
