@@ -115,6 +115,8 @@ def detect_with_context(raw_gray, endpoints, *, angle=None, margin=12, half=25):
         x,_y,w,_h,_=res['dash']; hmed=float(np.median([d[3] for d in res['digits']]))
         if x<margin-1 or x+w>width-margin+1 or x-left[0][1]<max(2,.16*hmed):
             res.update(status='abstain',reason='dash too near source arm/endpoint')
-        if any(d[0]<left[0][1] or d[0]+d[2]>right[0][1] for d in res['digits']):
-            res.update(status='abstain',reason='digit intersects source-arm extent')
+    # The same projection-separation veto applies when no explicit minus
+    # was detected: unsigned codes may still be accepted by draft OCR.
+    if any(d[0]<left[0][1] or d[0]+d[2]>right[0][1] for d in res.get('digits',())):
+        res.update(status='abstain',reason='digit intersects source-arm extent')
     return {**res,'raw_context':True,'view_shape':list(view.shape),'arm_bounds':[left[0][1],right[0][1]],'angle':angle}
