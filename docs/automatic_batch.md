@@ -1,6 +1,6 @@
 # Completed-report automatic draft batch (experimental)
 
-Run the existing `gravdigitizer digitize` semantic extraction first. This
+Run the existing `gravdigitizer digitize` semantic extraction first, with one original single-map report per sheet (`--max-dimension 0` and a saved GCP file when needed). Do not split or edit multi-map reports. This
 separate entry point consumes the **original automatic all-null** GeoPackage
 results, reports, masks and CSVs. It does not digitize the rasters again or
 certify any contour as gravity. Manual references, approved/reviewed values and
@@ -16,8 +16,57 @@ The source report must bind main, review and unmasked layer fingerprints and
 the original review CSVs. Use a single-layer GPKG with standard extraction
 schema.
 
-Generic illustrative manifest (replace every digest placeholder with the
-actual file hash; each sheet has its own files and unique ID):
+To avoid entering digests manually, prepare an explicit policy file at the job
+root, selecting raw/report paths and the exact directory containing original
+extraction artifacts. Example:
+
+```json
+{
+  "schema": 1,
+  "merge_crs": "EPSG:32631",
+  "sheets": [{
+    "sheet": "example-A",
+    "disposition": "merge",
+    "calibration": null,
+    "profile_review": false,
+    "raw": "input/A.tif",
+    "report": "extraction/A.report.json",
+    "artifact_directory": "extraction",
+    "gcps": null
+  }]
+}
+```
+
+Use a relative saved control filename in `gcps` if explicitly used. Optionally add
+`"expected_raw_sha256": "<64 lowercase hex characters>"` to each sheet policy,
+from an independently retained extraction-time raw digest; the helper refuses a
+mismatch. If omitted, the helper binds only the raw bytes present now; a legacy
+report cannot authenticate the original extraction raster. Report
+artifact **basenames** are resolved only inside the declared artifact directory;
+no external report pointers are followed. Choose the disposition and calibration
+explicitly for every sheet. This command independently checks the original
+all-null completed report and immutable source files with the existing batch
+validator, computes exact SHA-256 digests and creates a fresh manifest only
+when all inputs validate. It does not repair or approve uncertain sources:
+
+```sh
+python -m gravdigitizer.prepare_completed_manifest sheet-policy.json --output completed-manifest.json
+```
+
+Keep the policy and manifest in the same job-root directory, on a local
+filesystem supporting exclusive hard links (e.g. NTFS on Windows); if unavailable,
+the helper fails safely without publishing a manifest. Report basenames and saved
+control paths are interpreted on the current operating system; no cross-OS
+relocation guarantee is made. Windows device IDs such as `CON`, `NUL`, `COM1` and
+`LPT9` are refused by the helper. The manifest binds
+bytes present at preparation time; retain independently recorded original
+digests for historical source authentication. No default sign or coordinate
+system is guessed. Refused sources require independent investigation, not a
+modified report or recomputed digests for edited geometry.
+
+Alternatively, the complete manifest can be written manually. Generic illustrative
+manifest (replace every digest placeholder with the actual file hash; each sheet
+has its own files and unique ID):
 
 ```json
 {
@@ -70,8 +119,8 @@ values, implicit one decimal, 0.5 mGal step and genuine zero. It composes
 `auto_values`; never select it simply because a map resembles another. Set
 `profile_review: true` only for exact native verified metric sources to
 generate the existing read-only interval audit. Neither option changes
-geometry. For optical inference install the project OCR extra and local
-Tesseract; no online OCR is used.
+geometry. For optical inference install the project `[ocr,rapid]` extras and local
+Tesseract with English data; no online OCR is used.
 
 ```sh
 python -m gravdigitizer.automatic_batch manifest.json --output ./draft-output

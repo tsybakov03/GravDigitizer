@@ -2,22 +2,28 @@
 
 Automated candidate digitization of scanned geophysical contour maps using Python, computer vision and GIS. Exports isocontour lines with optional numeric gravity anomaly attributes; preserves geometric and label uncertainty. This is a reviewable digitizer, not a fully validated interpretation system.
 
-**Version 0.3.8 (experimental)** adds a reproducible completed-report automatic batch runner. Version 0.3.7 added a separate read-only survey-profile overlap audit. Version 0.3.6 added a separate opt-in automatic OCR **draft-value** pass for an explicitly confirmed calibration, without modifying candidate geometry. Version 0.3.5 added a read-only neighboring contour value audit; version 0.3.2 added optional gap-first local OCR review, with conflict and geometry safeguards. Version 0.3.1 added optional offline, independently verified hydrographic overlay evidence. Version 0.3.0 added opt-in gravity-line selection, OCR-supported numeric label separation/reconnection and hachure evidence/inference. The previous all-ink candidate extraction mode remains the default. Version 0.2.1 introduced local RapidOCR review and a read-only quality audit (`qc`).
+**Version 0.3.9 (experimental)** adds a validated manifest-preparation helper and bilingual native-workflow quickstart, without changing inference. Version 0.3.8 added a reproducible completed-report automatic batch runner. Version 0.3.7 added a separate read-only survey-profile overlap audit. Version 0.3.6 added a separate opt-in automatic OCR **draft-value** pass for an explicitly confirmed calibration, without modifying candidate geometry. Version 0.3.5 added a read-only neighboring contour value audit; version 0.3.2 added optional gap-first local OCR review, with conflict and geometry safeguards. Version 0.3.1 added optional offline, independently verified hydrographic overlay evidence. Version 0.3.0 added opt-in gravity-line selection, OCR-supported numeric label separation/reconnection and hachure evidence/inference. The previous all-ink candidate extraction mode remains the default. Version 0.2.1 introduced local RapidOCR review and a read-only quality audit (`qc`).
 
 ## Install on Windows
 
-Python 3.10+ (3.12 recommended) in PowerShell, from the repository root:
+Python 3.10+ (3.12 recommended) in PowerShell. For this development version, clone the `dot/complete-digitizer` branch rather than the older default branch, then run from the repository root:
+
+```powershell
+git clone --branch dot/complete-digitizer https://github.com/tsybakov03/GravDigitizer.git
+cd GravDigitizer
+```
 
 ```powershell
 py -3.12 -m venv .venv
 .\.venv\Scripts\python.exe -m pip install --upgrade pip
-.\.venv\Scripts\python.exe -m pip install -e ".[dev,ocr]"
+.\.venv\Scripts\python.exe -m pip install -e ".[dev,ocr,rapid]"
 .\.venv\Scripts\python.exe -m gravdigitizer --help
+.\.venv\Scripts\python.exe -c "import rapidocr, onnxruntime; print('RapidOCR imports available')"
 ```
 
-For automatic label detection, install the **Tesseract OCR** executable locally, add it to PATH and confirm `tesseract --version`. See the [official installation guide](https://tesseract-ocr.github.io/tessdoc/Installation.html). OCR is optional: `--no-ocr` and manual anchors work without it. No proprietary map or vector reference is transmitted to an external service. Windows CI is provided; this development run used Linux, not a verified Windows installation.
+The complete automatic-draft workflow uses the `[ocr,rapid]` extras and the **Tesseract OCR** executable locally. Add Tesseract to PATH, install its English language data and verify `tesseract --version` and `tesseract --list-langs` (look for `eng`). See the [official installation guide](https://tesseract-ocr.github.io/tessdoc/Installation.html). OCR is optional: `--no-ocr` and manual anchors work without it. No proprietary map or vector reference is transmitted to an external service. Windows CI is provided; this development run used Linux, not a verified Windows installation.
 
-Linux/macOS: `python3 -m venv .venv`, then `.venv/bin/python -m pip install -e '.[dev,ocr]'` and `.venv/bin/python -m gravdigitizer ...`. Below, `gravdigitizer` assumes the virtual environment is activated or its executable is on PATH.
+Linux/macOS: `python3 -m venv .venv`, then `.venv/bin/python -m pip install -e '.[dev,ocr,rapid]'` and `.venv/bin/python -m gravdigitizer ...`. Below, `gravdigitizer` assumes the virtual environment is activated or its executable is on PATH.
 
 ## Quick use
 
@@ -37,15 +43,24 @@ Each digitization creates JSON with coordinate/projection provenance, working-im
 ## Reproducible completed-report automatic batch (experimental)
 
 The separate `automatic_batch` module runs after extraction, not instead of
-`digitize`. First select each scan variant and its independently verified
-controls using the existing digitize manifest. For example, after installing
-the local OCR extras and preparing the extraction manifest:
+`digitize`. Select one original or rectified scan variant per physical sheet,
+with independently verified controls. The completed-report runner requires
+**one original report per map**, so run `digitize` separately for each sheet
+(or use a singleton extraction manifest), not an aggregate multi-map report.
+Use native resolution (`--max-dimension 0`); accepted merge inputs cannot be
+resampled or projectively rectified. For example, from the job root:
 
 ```text
-gravdigitizer digitize maps --manifest extraction-manifest.json --output extraction --format gpkg --gravity-review --remove-label-text --gap-ocr-review --ocr-engine rapid --target-crs EPSG:32631
+gravdigitizer digitize maps/A.tif --output extraction/A.gpkg --report extraction/A.report.json --max-dimension 0 --gravity-review --remove-label-text --gap-ocr-review --ocr-engine rapid --target-crs EPSG:32631 --preview
+python -m gravdigitizer.prepare_completed_manifest sheet-policy.json --output completed-manifest.json
 python -m gravdigitizer.automatic_batch completed-manifest.json --output draft-output
 python -m gravdigitizer.automatic_batch completed-manifest.json --output draft-output --resume
 ```
+
+If a sheet requires explicit controls, add `--gcps controls/A.csv --crs <verified-native-CRS>`
+using a saved local GCP file (not inline coordinates); preserve its exact bytes
+and original path. Use the same job root for extraction and batch preparation.
+See the [Russian Windows quickstart](docs/quickstart_ru.md) for a complete example.
 
 Replace the example CRS with the independently verified common projected
 metre CRS. The second manifest binds each original completed report, exact
@@ -301,10 +316,14 @@ In a local development sheet, 12 eligible provisional magnitude rows yielded two
 
 Для проверки значений в ГИС используйте `*.values_review.csv`: `layer` и `Id` связывают строку с конкретным слоем; `candidate_value` — предложение, `Z_mGal` — фактически записанное значение. Скопируйте таблицу, проверьте исходный скан, для подтверждённой строки основного слоя (`main`) задайте `approved=true`, в `approved_value` внесите подписанное число (например `-38.5`, `+12.0` или `0`; положительный плюс сохраните в текстовом формате). После этого `gravdigitizer apply-values исходный.gpkg --review проверено.csv --output подтверждённый.gpkg` создаёт новый вектор, не перерисовывая геометрию. Слой должен быть тем же неизменённым исходным файлом, к которому привязана таблица. Неподтверждённые или конфликтующие значения в Z_mGal не попадают; замена уже записанного значения требует отдельного `--replace-existing` после проверки.
 
-**Пакетный запуск по готовым отчётам (0.3.8, экспериментально):** сначала
-выполните `digitize` с манифестом исходных листов, затем используйте отдельную
-команду `python -m gravdigitizer.automatic_batch completed-manifest.json --output draft-output`.
-[Пример манифеста и описание проверок](docs/automatic_batch.md). Манифест
+**Пакетный запуск по готовым отчётам (0.3.9, экспериментально):** сначала
+выполните `digitize` отдельно для каждого листа при нативном разрешении
+(`--max-dimension 0`), с оригинальным отдельным JSON-отчётом. После явного выбора
+политики листов используйте `python -m gravdigitizer.prepare_completed_manifest
+sheet-policy.json --output completed-manifest.json`, затем отдельную команду
+`python -m gravdigitizer.automatic_batch completed-manifest.json --output draft-output`.
+[Пошаговое руководство для Windows](docs/quickstart_ru.md),
+[пример манифеста и описание проверок](docs/automatic_batch.md). Манифест
 связывает исходные растр, отчёт, файлы привязки, векторные слои, маску и CSV
 по заранее записанным SHA-256. По умолчанию значения остаются неизвестными;
 автоматическая калибровка только явно подтверждённая для данной серии.
