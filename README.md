@@ -2,7 +2,7 @@
 
 Automated candidate digitization of scanned geophysical contour maps using Python, computer vision and GIS. Exports isocontour lines with optional numeric gravity anomaly attributes; preserves geometric and label uncertainty. This is a reviewable digitizer, not a fully validated interpretation system.
 
-**Version 0.3.7 (experimental)** adds a separate read-only survey-profile overlap audit. Version 0.3.6 added a separate opt-in automatic OCR **draft-value** pass for an explicitly confirmed calibration, without modifying candidate geometry. Version 0.3.5 added a read-only neighboring contour value audit; version 0.3.2 added optional gap-first local OCR review, with conflict and geometry safeguards. Version 0.3.1 added optional offline, independently verified hydrographic overlay evidence. Version 0.3.0 added opt-in gravity-line selection, OCR-supported numeric label separation/reconnection and hachure evidence/inference. The previous all-ink candidate extraction mode remains the default. Version 0.2.1 introduced local RapidOCR review and a read-only quality audit (`qc`).
+**Version 0.3.8 (experimental)** adds a reproducible completed-report automatic batch runner. Version 0.3.7 added a separate read-only survey-profile overlap audit. Version 0.3.6 added a separate opt-in automatic OCR **draft-value** pass for an explicitly confirmed calibration, without modifying candidate geometry. Version 0.3.5 added a read-only neighboring contour value audit; version 0.3.2 added optional gap-first local OCR review, with conflict and geometry safeguards. Version 0.3.1 added optional offline, independently verified hydrographic overlay evidence. Version 0.3.0 added opt-in gravity-line selection, OCR-supported numeric label separation/reconnection and hachure evidence/inference. The previous all-ink candidate extraction mode remains the default. Version 0.2.1 introduced local RapidOCR review and a read-only quality audit (`qc`).
 
 ## Install on Windows
 
@@ -33,6 +33,36 @@ gravdigitizer evaluate output/contours.shp independent-reference.shp --tolerance
 - **Evaluation** is independent; no vector reference is passed into raster inference. Report includes physical-distance-based length proximity, reference recall, label coverage and value matches; interpret metrics in light of incomplete reference coverage. Clip to a reviewed map footprint when appropriate.
 
 Each digitization creates JSON with coordinate/projection provenance, working-image dimensions, warnings, candidate counts, labels/nulls and anchors. `--preview` creates a full working-resolution PNG with green assigned lines, orange unassigned lines, blue label anchors. `--export-anchors` saves anchor CSV for correction. Confidence fields are heuristic, not calibrated probabilities. Verify line extraction and OCR against the underlying map before scientific or engineering use.
+
+## Reproducible completed-report automatic batch (experimental)
+
+The separate `automatic_batch` module runs after extraction, not instead of
+`digitize`. First select each scan variant and its independently verified
+controls using the existing digitize manifest. For example, after installing
+the local OCR extras and preparing the extraction manifest:
+
+```text
+gravdigitizer digitize maps --manifest extraction-manifest.json --output extraction --format gpkg --gravity-review --remove-label-text --gap-ocr-review --ocr-engine rapid --target-crs EPSG:32631
+python -m gravdigitizer.automatic_batch completed-manifest.json --output draft-output
+python -m gravdigitizer.automatic_batch completed-manifest.json --output draft-output --resume
+```
+
+Replace the example CRS with the independently verified common projected
+metre CRS. The second manifest binds each original completed report, exact
+scan, controls/sidecars, candidate and review layers, mask and CSVs with
+independently recorded SHA-256 digests. See the [complete manifest example and
+limitations](docs/automatic_batch.md). Calibration defaults to null (never
+guess values). Opt in to the fixed local automatic-value policy only for a
+series whose owner explicitly confirmed that calibration. Profile overlap
+audit is optional and read-only. Independent native georeference reproduction
+is required for merge; pixel and conflicting sheets remain separate. The
+mosaic retains every eligible candidate with source sheet and ID lineage,
+without reprojection, deduplication, clipping or seam joins. The workflow
+refuses stale input, mixed CRS and inconsistent checkpoints. Source evidence
+remains external and unchanged, and the final completion marker appears only
+after successful validation. Hashes detect inconsistent artifacts, not
+coordinated forgery. A completed run is an experimental candidate draft, not
+a scientific final map; values may remain entirely NULL.
 
 ## Georeferencing and scanned inputs
 
@@ -270,6 +300,20 @@ In a local development sheet, 12 eligible provisional magnitude rows yielded two
 **Проверка по независимой гидрографии:** если привязка листа подтверждена отдельно, локальный файл `.gpkg`/`.shp`/`.geojson` водотоков/границ воды можно подключить через `--hydro-layer water.gpkg --hydro-georef-verified` (в многослойном источнике явно укажите нужные слои, например `--hydro-layer-name waterways,water_areas`; сетевые/VRT-источники не разрешены). Сравнение идёт в метрической проекции по протяжённому совпадению направления, а не удалением всего в буфере. Совпадающие неподписанные линии переводятся в слой проверки, не исчезают; линии с подтверждённым текстовым разрывом или прямым значением защищены. Привязка без подтверждения, пиксельные данные и приближённая привязка не используются для отбора. Пересчёт координат выполняется локально проверенной операцией без ballpark-приближений; при неизвестной точности операции или недоступных сетках гидрографию не применяют. Web Mercator не подходит для такого сравнения. Даже раздельные фрагменты гидрографии могут образовать серию совпадений; это не доказывает непрерывное русло. В пакетном манифесте `hydro_georef_verified` указывается отдельно на проверенных листах. Неполная современная гидрография и исторические различия не позволяют считать отсутствие совпадения доказательством изоаномалии. Для данных OSM указывайте [© OpenStreetMap contributors](https://www.openstreetmap.org/copyright), ODbL и дату/границы локального набора. Программа не скачивает данные по сети и не отправляет исходные карты во внешний сервис.
 
 Для проверки значений в ГИС используйте `*.values_review.csv`: `layer` и `Id` связывают строку с конкретным слоем; `candidate_value` — предложение, `Z_mGal` — фактически записанное значение. Скопируйте таблицу, проверьте исходный скан, для подтверждённой строки основного слоя (`main`) задайте `approved=true`, в `approved_value` внесите подписанное число (например `-38.5`, `+12.0` или `0`; положительный плюс сохраните в текстовом формате). После этого `gravdigitizer apply-values исходный.gpkg --review проверено.csv --output подтверждённый.gpkg` создаёт новый вектор, не перерисовывая геометрию. Слой должен быть тем же неизменённым исходным файлом, к которому привязана таблица. Неподтверждённые или конфликтующие значения в Z_mGal не попадают; замена уже записанного значения требует отдельного `--replace-existing` после проверки.
+
+**Пакетный запуск по готовым отчётам (0.3.8, экспериментально):** сначала
+выполните `digitize` с манифестом исходных листов, затем используйте отдельную
+команду `python -m gravdigitizer.automatic_batch completed-manifest.json --output draft-output`.
+[Пример манифеста и описание проверок](docs/automatic_batch.md). Манифест
+связывает исходные растр, отчёт, файлы привязки, векторные слои, маску и CSV
+по заранее записанным SHA-256. По умолчанию значения остаются неизвестными;
+автоматическая калибровка только явно подтверждённая для данной серии.
+В общую мозаику попадают только листы с независимо воспроизводимой нативной
+метрической привязкой в одной CRS; пиксельные и конфликтные листы хранятся
+отдельно. Нет автоматического перепроецирования, обрезки, удаления дублей
+или сшивания линий. Исходники сохраняются, а происхождение каждой линии
+записано в отчёте. `--resume` проверяет точные входы и результаты. Это
+черновая автоматическая оцифровка, а не научно подтверждённая финальная карта.
 
 **Проверка наложения на геофизические профили без редактирования (0.3.7):** отдельный модуль `python -m gravdigitizer.profile_review` (команда и обязательные SHA-256 указаны выше) ищет длинную почти прямую линию с регулярными компактными точками наблюдений. В JSON отмечает только протяжённые участки кандидатов, совпадающие с подтверждённым участком профильной линии по положению и направлению; дублирующие интервалы объединяются без двойного подсчёта длины. Нужны неизменённый автоматически полученный GeoPackage и его точный отчёт, исходный растр без ресэмплинга/ректификации, воспроизводимая метрическая привязка. При внешних опорных точках явно задайте исходный файл и его проверенный SHA-256. Модуль не удаляет объекты, не обрезает и не перестраивает линии, не меняет `Z_mGal` и не использует ручной эталон. Он может обнаружить лишь часть профильного штриха и пропустить другие смешанные линии: отсутствие отметки не доказывает правильность объекта. Это список участков для проверки, а не научно подтверждённое исправление карты.
 
