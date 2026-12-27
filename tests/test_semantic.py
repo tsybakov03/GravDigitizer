@@ -96,6 +96,24 @@ def test_thin_transverse_meander_with_multiple_crossings_is_reviewed():
     )
 
 
+def test_single_kink_in_continuous_curve_is_not_overpenalized():
+    curve = _path([[50, 40], [50, 55], [50, 70], [60, 70], [60, 85]])
+    mixed = _path(
+        [[50, 40], [50, 50], [60, 50], [60, 60], [70, 60], [70, 70], [80, 70], [80, 85]]
+    )
+    curve_image = np.full((150, 150), 255, np.uint8)
+    mixed_image = np.full_like(curve_image, 255)
+    _draw(curve_image, curve)
+    _draw(mixed_image, mixed)
+
+    result = classify_contours(curve_image, [curve], glyph_height_px=21)[0]
+    mixed_result = classify_contours(mixed_image, [mixed], glyph_height_px=21)[0]
+
+    assert result.class_name == "gravity_candidate"
+    assert "angular_or_mixed" in result.reason
+    assert mixed_result.class_name == "ambiguous"
+
+
 def test_component_glyph_scale_is_not_inflated_by_minlength_candidate_bias():
     from gravdigitizer.contours import ink_mask
     from gravdigitizer.semantic import _component_glyph_scale

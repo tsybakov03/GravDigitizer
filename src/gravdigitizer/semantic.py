@@ -514,7 +514,13 @@ def classify_contours(
             score += 0.10
             reasons.append("large_loop")
         if e.sharp_turns > 0.17:
-            score -= 0.20
+            well_supported_curve = (
+                e.ink_fraction >= 0.97
+                and not e.straight
+                and e.span >= 1.8 * glyph
+                and e.sharp_turns <= 0.25
+            )
+            score -= 0.10 if well_supported_curve else 0.20
             reasons.append("angular_or_mixed")
         if e.gap_runs >= 2 and e.gap_fraction > 0.07:
             score -= 0.10
