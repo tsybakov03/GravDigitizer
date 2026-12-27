@@ -39,6 +39,21 @@ def test_closed_loop_traced_once():
     assert np.max(np.abs(radius - 45)) < 2.5
 
 
+def test_simplification_keeps_unsimplified_analysis_trace():
+    im = np.full((200, 200), 255, np.uint8)
+    cv2.circle(im, (100, 100), 45, 0, 3)
+    raw = extract_contours(
+        im, min_length_px=30, auto_frame=False, max_gap_px=0, simplify_px=0
+    )
+    simplified = extract_contours(
+        im, min_length_px=30, auto_frame=False, max_gap_px=0, simplify_px=2
+    )
+
+    assert len(raw) == len(simplified) == 1
+    assert len(simplified[0].points) < len(raw[0].points)
+    assert np.array_equal(raw[0].points, simplified[0].analysis_points)
+
+
 def test_crossing_keeps_two_straight_centrelines():
     im = np.full((160, 160), 255, np.uint8)
     cv2.line(im, (20, 80), (140, 80), 0, 1)

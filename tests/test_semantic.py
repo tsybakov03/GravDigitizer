@@ -53,6 +53,25 @@ def test_known_text_bridge_not_counted_as_dotted_ink():
     assert cs[0].class_name == "gravity_candidate"
 
 
+def test_semantic_classification_uses_raw_trace_not_simplified_output():
+    img = np.full((180, 320), 255, np.uint8)
+    x = np.arange(20, 300, dtype=np.float32)
+    raw = np.column_stack((x, 90 + 18 * np.sin(x / 45))).astype(np.float32)
+    cv2.polylines(img, [np.rint(raw).astype(np.int32)], False, 0, 2)
+    simplified = np.array([[20, 90], [299, 90]], dtype=np.float32)
+    length = float(np.linalg.norm(np.diff(raw, axis=0), axis=1).sum())
+    contour = PixelContour(simplified, length, 0.9, False, raw_points=raw)
+    plain_simplified = _path(simplified)
+
+    with_raw_trace = classify_contours(img, [contour], glyph_height_px=18)[0]
+    without_raw_trace = classify_contours(img, [plain_simplified], glyph_height_px=18)[
+        0
+    ]
+
+    assert with_raw_trace.class_name == "gravity_candidate"
+    assert without_raw_trace.class_name == "ambiguous"
+
+
 def test_bad_options_rejected_and_empty_stable():
     img = np.full((40, 40), 255, np.uint8)
     assert classify_contours(img, []) == []

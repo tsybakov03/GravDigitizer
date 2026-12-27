@@ -32,6 +32,12 @@ class PixelContour:
     confidence: float
     closed: bool
     text_bridges: tuple[TextBridge, ...] = ()
+    raw_points: np.ndarray | None = None
+
+    @property
+    def analysis_points(self) -> np.ndarray:
+        """Return the unsimplified trace when available."""
+        return self.points if self.raw_points is None else self.raw_points
 
 
 def ink_mask(image: np.ndarray, *, color_mode: str = "auto") -> np.ndarray:
@@ -725,7 +731,11 @@ def extract_contours(
             * (0.66 + 0.34 * smoothness)
         )
         conf = float(np.clip(score, 0.05, 0.94))
-        q = (q.astype(np.float32) + 0.5) / np.array([sx, sy], np.float32) - 0.5 + origin
+        scale_xy = np.array([sx, sy], np.float32)
+        raw_points = None
+        if not np.array_equal(q, p):
+            raw_points = (p.astype(np.float32) + 0.5) / scale_xy - 0.5 + origin
+        q = (q.astype(np.float32) + 0.5) / scale_xy - 0.5 + origin
         native_length = _length(p / np.array([sx, sy], np.float32))
 
         def native_point(point):
@@ -737,7 +747,9 @@ def extract_contours(
             TextBridge(b.region_index, native_point(b.start), native_point(b.end))
             for b in bridges
         )
-        result.append(PixelContour(q, native_length, conf, closed, native_bridges))
+        result.append(
+            PixelContour(q, native_length, conf, closed, native_bridges, raw_points)
+        )
     result.sort(
         key=lambda c: (-c.length_px, float(c.points[0, 1]), float(c.points[0, 0]))
     )

@@ -57,7 +57,7 @@ def _resample(points: np.ndarray, step: float) -> tuple[np.ndarray, float]:
 def _glyph_scale(contours: list[PixelContour], shape: tuple[int, int]) -> float:
     spans = []
     for c in contours:
-        p = np.asarray(c.points, dtype=float)
+        p = np.asarray(c.analysis_points, dtype=float)
         if len(p) < 2:
             continue
         sx, sy = np.ptp(p, axis=0)
@@ -97,7 +97,8 @@ def _evidence(
     mask: np.ndarray,
     glyph: float,
 ) -> _Evidence:
-    p, length = _resample(c.points, 1.0)
+    points = c.analysis_points
+    p, length = _resample(points, 1.0)
     if len(p) < 2:
         p = np.zeros((2, 2), dtype=float)
     h, w = width.shape
@@ -135,7 +136,7 @@ def _evidence(
     )
     # Estimate stroke width across the local tangent. Unlike distance-transform
     # radii, this separates a one-pixel and two-pixel raster stroke.
-    qwidth, _ = _resample(c.points, max(3.0, glyph * 0.3))
+    qwidth, _ = _resample(points, max(3.0, glyph * 0.3))
     if len(qwidth) >= 2:
         tangent = np.gradient(qwidth, axis=0)
         tangent /= np.maximum(np.linalg.norm(tangent, axis=1)[:, None], 1e-8)
@@ -166,7 +167,7 @@ def _evidence(
         chord > 0.85 * length
         and dev <= max(2.2 * max(radial_width, 1.0), 0.012 * chord)
     )
-    q, _ = _resample(c.points, max(3.0, glyph * 0.45))
+    q, _ = _resample(points, max(3.0, glyph * 0.45))
     angles = np.diff(q, axis=0)
     if len(angles) > 1:
         norms = np.linalg.norm(angles, axis=1)
@@ -176,7 +177,7 @@ def _evidence(
         sharp = float(np.mean(cosine < 0.25))
     else:
         sharp = 0.0
-    vpath, _ = _resample(c.points, max(2.5, glyph * 0.21))
+    vpath, _ = _resample(points, max(2.5, glyph * 0.21))
     reversals = 0.0
     if len(vpath) >= 5:
         smooth = gaussian_filter1d(vpath, 1.0, axis=0, mode="nearest")
@@ -271,7 +272,7 @@ def classify_contours(
     for i, c in enumerate(contours):
         if i in corroborated or data[i].span < 3 * glyph:
             continue
-        q, _ = _resample(c.points, max(2.0, glyph * 0.15))
+        q, _ = _resample(c.analysis_points, max(2.0, glyph * 0.15))
         if len(q) < 3:
             continue
         for j in corroborated:
@@ -299,7 +300,7 @@ def classify_contours(
         e = data[i]
         if i in corroborated or e.span < 2.5 * glyph or e.periodic_gaps:
             continue
-        q, _ = _resample(c.points, max(2.5, min(4.0, glyph * 0.20)))
+        q, _ = _resample(c.analysis_points, max(2.5, min(4.0, glyph * 0.20)))
         if len(q) < 3:
             continue
         v = np.gradient(q, axis=0)
@@ -383,7 +384,7 @@ def classify_contours(
     endpoint_axes = []
     endpoint_owners = []
     for i, c in enumerate(contours):
-        q, _ = _resample(c.points, max(2.5, glyph * 0.21))
+        q, _ = _resample(c.analysis_points, max(2.5, glyph * 0.21))
         if len(q) < 3 or c.closed or c.text_bridges:
             continue
         for sign in (0, 1):

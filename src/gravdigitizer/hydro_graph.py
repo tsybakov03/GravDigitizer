@@ -194,7 +194,7 @@ def detect_hydrograph(
     for i, contour in enumerate(contours):
         if contour.closed or contour.text_bridges or contour.length_px < 1.8 * glyph:
             continue
-        q, locs = _samples(contour.points, step)
+        q, locs = _samples(contour.analysis_points, step)
         if len(q) < 2 * look + 1:
             continue
         samples[i] = q
