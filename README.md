@@ -2,6 +2,8 @@
 
 Automated candidate digitization of scanned geophysical contour maps using Python, computer vision and GIS. Exports isocontour lines with optional numeric gravity anomaly attributes; preserves geometric and label uncertainty. This is a reviewable digitizer, not a fully validated interpretation system.
 
+**Version 0.2.1** adds an optional local RapidOCR review backend and a read-only vector quality audit (`qc`). Both preserve the existing uncertainty and manual-review safeguards.
+
 ## Install on Windows
 
 Python 3.10+ (3.12 recommended) in PowerShell, from the repository root:
@@ -115,3 +117,24 @@ A digitize-manifest object may also supply **per-sheet verified geographic contr
 ```
 
 Control paths are resolved relative to this manifest; inline/file GCPs undergo the same finite/non-collinear validation. The report records control source/count, working dimensions, requested ROI and size limit, and georeference provenance. Always verify the original map’s printed datum/projection, control locations and independent check points before trusting the resulting coordinates.
+
+### Read-only quality audit
+
+```text
+gravdigitizer qc output/merged.shp --output output/quality-audit.json --expect-sheet sheet_a --expect-sheet sheet_b
+```
+
+This produces JSON schema/geometry/topology diagnostics (duplicate IDs/geometries, malformed or missing values, short/long lines, crossings, near-coincident candidates, confidence flags and expected sheet coverage). The audit never deletes or edits contours. Distance checks require a metric projected CRS and are skipped otherwise. Set `--near-distance-m 0` to disable the near-coincidence check; adjust `--short-length-m`, `--long-length-m`, `--near-distance-m`, `--near-length-ratio` and `--confidence-threshold` for a reviewed map scale. Flags indicate candidates for manual investigation, not proven erroneous features.
+
+### Optional local RapidOCR review backend
+
+Install the opt-in CPU ONNX backend in Python 3.12 with `python -m pip install -e ".[rapid]"`. The default Tesseract behavior and dependencies are unchanged. Run:
+
+```text
+gravdigitizer digitize maps/sheet.tif --output output/rapid-review.shp --ocr-engine rapid --export-anchors --preview
+gravdigitizer review maps/sheet.tif --output output/rapid-review.html --anchors output/rapid-review.anchors.csv
+```
+
+RapidOCR runs locally, with no external OCR service or transfer of map pixels. It is **review-only**, even if the sheet's calibrated range, step or sign convention is supplied. Every RapidOCR token is provisional (`rapid_ocr_review` for signed candidates; `rapid_ocr_unsigned` for magnitude with unresolved sign); raw text and engine provenance are preserved in JSON/CSV. Open the review HTML, verify each candidate on the map (select its sign explicitly when unknown), approve, and download a manual CSV for `--labels`. Raw provisional RapidOCR CSV is not accepted as manual inference input. Set `ocr_engine` per-file in a manifest to opt into RapidOCR for selected sheets; the default is `tesseract`.
+
+A local development comparison of 20 manually centered/oriented historical label crops yielded 19/20 correct RapidOCR recognitions, versus 6/20 with Tesseract. This was an **isolated recognition test**, not full-sheet candidate detection or end-to-end contour/value validation, and should not be extrapolated to arbitrary maps or used to estimate final vector accuracy. Candidate grouping/localization and sign association still require review. The optional CI smoke tests installation/imports without running the model; actual Windows ONNX inference has not been verified by this Linux development run.

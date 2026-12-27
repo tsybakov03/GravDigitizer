@@ -31,6 +31,7 @@ class DigitizeOptions:
     max_dimension: int | None = 5000
     labels_file: Path | None = None
     use_ocr: bool = True
+    ocr_engine: str = "tesseract"
     ocr_confidence: float = 0.8
     review_confidence: float | None = None
     label_distance: float = 30.0
@@ -131,7 +132,7 @@ def _preview(path, image, contours, assignments, anchors):
                 width=width,
             )
     for a in anchors:
-        uncertain = a.source == "ocr_unsigned"
+        uncertain = a.source in {"ocr_unsigned", "rapid_ocr_unsigned"}
         anchor_color = "#bc1585" if uncertain else "#006aff"
         draw.ellipse(
             (a.x - 4, a.y - 4, a.x + 4, a.y + 4), outline=anchor_color, width=2
@@ -346,6 +347,7 @@ def digitize_raster(
     )
     report["label_convention"] = {
         "units": "mGal",
+        "ocr_engine": options.ocr_engine,
         "implicit_decimal_places": options.implicit_decimal_places,
         "scale": options.label_scale,
         "unsigned_sign": options.unsigned_sign,
@@ -359,6 +361,8 @@ def digitize_raster(
     }
     anchors = []
     anchors_ready = False
+    report["ocr_engine_requested"] = options.ocr_engine
+    report["label_detection_engine"] = None
     if options.labels_file is not None:
         anchors = load_label_anchors(options.labels_file)
         if any(
@@ -370,10 +374,19 @@ def digitize_raster(
             if any(not (x0 <= a.x < x1 and y0 <= a.y < y1) for a in anchors):
                 raise ValueError("Manual anchor outside working image ROI")
         report["label_detection"] = "manual"
+        report["label_detection_engine"] = "manual"
         anchors_ready = True
     elif options.use_ocr and contours:
         try:
-            anchors = detect_label_anchors(
+            if options.ocr_engine == "rapid":
+                from gravdigitizer.rapid_ocr import detect_rapid_review_anchors
+
+                detector = detect_rapid_review_anchors
+            elif options.ocr_engine == "tesseract":
+                detector = detect_label_anchors
+            else:
+                raise ValueError(f"Unsupported OCR engine: {options.ocr_engine}")
+            anchors = detector(
                 raster.image,
                 min_confidence=options.ocr_confidence,
                 roi=options.roi,
@@ -385,18 +398,33 @@ def digitize_raster(
                 include_unsigned_review=True,
                 review_min_confidence=options.review_confidence,
             )
-            anchors_ready = (
-                options.label_range is not None and options.label_step is not None
-            )
-            report["label_detection"] = (
-                "ocr_calibrated" if anchors_ready else "ocr_candidates_only"
-            )
-            if not anchors_ready:
+            report["label_detection_engine"] = options.ocr_engine
+            if options.ocr_engine == "rapid":
+                # Review backend is never trusted for automatic contour attribution,
+                # even where a verified legend and explicit OCR signs are present.
+                anchors_ready = False
+                report["label_detection"] = "rapid_review_only"
                 report["warnings"].append(
-                    "OCR candidates are saved for review, but no OCR values are assigned without the verified map legend range and interval."
+                    "RapidOCR candidates require human review and approval; no RapidOCR value is automatically assigned."
                 )
-        except RuntimeError as error:
-            report["label_detection"] = "ocr_unavailable"
+            else:
+                anchors_ready = (
+                    options.label_range is not None and options.label_step is not None
+                )
+                report["label_detection"] = (
+                    "ocr_calibrated" if anchors_ready else "ocr_candidates_only"
+                )
+                if not anchors_ready:
+                    report["warnings"].append(
+                        "OCR candidates are saved for review, but no OCR values are assigned without the verified map legend range and interval."
+                    )
+        except (RuntimeError, ImportError) as error:
+            report["label_detection"] = (
+                "rapid_unavailable"
+                if options.ocr_engine == "rapid"
+                else "ocr_unavailable"
+            )
+            report["label_detection_engine"] = options.ocr_engine
             report["warnings"].append(str(error))
     else:
         report["label_detection"] = "disabled" if not options.use_ocr else "no_contours"
@@ -405,7 +433,8 @@ def digitize_raster(
         [
             a
             for a in anchors
-            if a.source != "ocr_unsigned"
+            if a.source
+            not in {"ocr_unsigned", "rapid_ocr_unsigned", "rapid_ocr_review"}
             and (
                 options.labels_file is not None
                 or a.confidence >= options.ocr_confidence
@@ -419,7 +448,12 @@ def digitize_raster(
         raise RuntimeError("Invalid label assignment length")
     report.update(
         anchor_count=len(anchors),
-        unsigned_anchor_count=sum(a.source == "ocr_unsigned" for a in anchors),
+        unsigned_anchor_count=sum(
+            a.source in {"ocr_unsigned", "rapid_ocr_unsigned"} for a in anchors
+        ),
+        rapid_review_count=sum(
+            a.source in {"rapid_ocr_unsigned", "rapid_ocr_review"} for a in anchors
+        ),
         labeled_count=sum(a.value is not None for a in assignments),
         unlabeled_count=sum(a.value is None for a in assignments),
         label_methods=dict(Counter(str(a.source) for a in assignments)),

@@ -499,7 +499,9 @@ def test_review_sign_gate_javascript_if_node_available():
     source = "\n".join(
         line
         for line in _PAGE.splitlines()
-        if line.startswith(("function signReady(", "function chooseSign("))
+        if line.startswith(
+            ("function needsSign(", "function signReady(", "function chooseSign(")
+        )
     )
     js = (
         """const assert=require('node:assert/strict');const labelMode=true;
@@ -508,7 +510,9 @@ def test_review_sign_gate_javascript_if_node_available():
         + """\nlet row={source:'ocr_unsigned',magnitude:38.5,value:38.5,signConfirmed:false,signChoice:'',approved:false};
     assert.equal(signReady(row),false);chooseSign(row,'-1');assert.equal(signReady(row),true);assert.equal(row.value,-38.5);assert.equal(row.approved,false);
     row.approved=true;chooseSign(row,'');assert.equal(signReady(row),false);assert.equal(row.approved,false);
-    chooseSign(row,'1');assert.equal(row.value,38.5);assert.equal(signReady(row),true);"""
+    chooseSign(row,'1');assert.equal(row.value,38.5);assert.equal(signReady(row),true);
+    let rapid={source:'rapid_ocr_unsigned',magnitude:38.5,value:38.5,signConfirmed:false,signChoice:'',approved:false};
+    assert.equal(signReady(rapid),false);chooseSign(rapid,'-1');assert.equal(signReady(rapid),true);assert.equal(rapid.value,-38.5);"""
     )
     subprocess.run([node, "-e", js], check=True, capture_output=True, text=True)
 
@@ -743,6 +747,184 @@ def test_manifest_review_confidence_is_per_sheet(tmp_path, monkeypatch):
     assert report["maps"][0]["label_convention"]["effective_review_confidence"] == 0.6
     assert report["maps"][1]["label_convention"]["effective_review_confidence"] == 0.8
     manifest.write_text('[{"file":"one.tif","review_confidence":1.1}]')
+    assert (
+        main(
+            [
+                "digitize",
+                str(src),
+                "--manifest",
+                str(manifest),
+                "--output",
+                str(tmp_path / "invalid"),
+            ]
+        )
+        == 2
+    )
+
+
+def test_qc_cli_is_read_only_and_reports_flags(tmp_path):
+    from shapely.geometry import LineString
+
+    vector = tmp_path / "lines.gpkg"
+    frame = gpd.GeoDataFrame(
+        {
+            "Id": [1, 1],
+            "Z_mGal": [-38.5, None],
+            "Conf": [0.9, 0.2],
+            "Sheet": ["A", "A"],
+        },
+        geometry=[
+            LineString([(500000, 7000000), (500100, 7000000)]),
+            LineString([(500020, 7000010), (500030, 7000010)]),
+        ],
+        crs="EPSG:32650",
+    )
+    frame.to_file(vector, driver="GPKG")
+    original = vector.read_bytes()
+    result = tmp_path / "audit.json"
+    assert (
+        main(
+            [
+                "qc",
+                str(vector),
+                "--output",
+                str(result),
+                "--near-distance-m",
+                "0",
+                "--expect-sheet",
+                "A",
+                "--expect-sheet",
+                "B",
+            ]
+        )
+        == 0
+    )
+    report = json.loads(result.read_text())
+    assert report["feature_count"] == 2 and report["metric_projected"] is True
+    assert report["missing_expected_sheets"] == ["B"]
+    assert report["flag_counts"] and vector.read_bytes() == original
+    assert (
+        main(
+            ["qc", str(vector), "--output", str(vector.with_suffix(".provenance.json"))]
+        )
+        == 2
+    )
+
+
+def test_rapid_engine_is_provisional_even_with_calibration(tmp_path, monkeypatch):
+    import csv
+
+    import pytest
+
+    from gravdigitizer import labels, rapid_ocr
+    from gravdigitizer.labels import LabelAnchor, load_label_anchors
+
+    src = tmp_path / "map.tif"
+    _image(src)
+    observed = []
+
+    def detect(*args, **kwargs):
+        observed.append(kwargs)
+        return [
+            LabelAnchor(85, 50, -38.5, 0.95, "rapid_ocr_review", "-385"),
+            LabelAnchor(42, 70, 42.5, 0.92, "rapid_ocr_unsigned", "425"),
+        ]
+
+    monkeypatch.setattr(rapid_ocr, "detect_rapid_review_anchors", detect)
+
+    def forbid(*args, **kwargs):
+        raise AssertionError("Tesseract should not run in Rapid mode")
+
+    monkeypatch.setattr(labels, "detect_label_anchors", forbid)
+    output = tmp_path / "rapid.shp"
+    flags = [
+        "--no-auto-frame",
+        "--keep-grid",
+        "--export-anchors",
+        "--ocr-engine",
+        "rapid",
+        "--label-range",
+        "-50",
+        "-20",
+        "--label-step",
+        "0.5",
+        "--implicit-decimal-places",
+        "1",
+    ]
+    assert main(["digitize", str(src), "--output", str(output), *flags]) == 0
+    report = _summary(output)
+    assert (
+        report["label_detection"] == "rapid_review_only"
+        and report["label_detection_engine"] == "rapid"
+    )
+    assert (
+        report["rapid_review_count"] == 2
+        and report["unsigned_anchor_count"] == 1
+        and report["labeled_count"] == 0
+    )
+    assert observed[0]["value_range"] == (-50, -20)
+    assert gpd.read_file(output).Z_mGal.isna().all()
+    anchors = output.with_suffix(".anchors.csv")
+    with anchors.open(encoding="utf-8-sig", newline="") as file:
+        rows = list(csv.DictReader(file))
+    assert {row["source"] for row in rows} == {"rapid_ocr_review", "rapid_ocr_unsigned"}
+    assert {row["text"] for row in rows} == {"-385", "425"}
+    with pytest.raises(ValueError, match="provisional"):
+        load_label_anchors(anchors)
+    html = tmp_path / "rapid.html"
+    assert (
+        main(["review", str(src), "--output", str(html), "--anchors", str(anchors)])
+        == 0
+    )
+    content = html.read_text(encoding="utf8")
+    assert (
+        '"source": "rapid_ocr_review"' in content
+        and '"source": "rapid_ocr_unsigned"' in content
+    )
+
+
+def test_manifest_can_choose_rapid_for_only_one_sheet(tmp_path, monkeypatch):
+    from gravdigitizer import labels, rapid_ocr
+
+    seen = []
+
+    def rapid(*args, **kwargs):
+        seen.append("rapid")
+        return []
+
+    def tesseract(*args, **kwargs):
+        seen.append("tesseract")
+        return []
+
+    monkeypatch.setattr(rapid_ocr, "detect_rapid_review_anchors", rapid)
+    monkeypatch.setattr(labels, "detect_label_anchors", tesseract)
+    src = tmp_path / "maps"
+    src.mkdir()
+    _image(src / "one.tif")
+    _image(src / "two.tif")
+    manifest = tmp_path / "m.json"
+    manifest.write_text('[{"file":"one.tif","ocr_engine":"rapid"},"two.tif"]')
+    out = tmp_path / "out"
+    assert (
+        main(
+            [
+                "digitize",
+                str(src),
+                "--manifest",
+                str(manifest),
+                "--output",
+                str(out),
+                "--keep-grid",
+                "--no-auto-frame",
+            ]
+        )
+        == 0
+    )
+    assert seen == ["rapid", "tesseract"]
+    report = json.loads((out / "report.json").read_text())
+    assert report["maps"][0]["label_detection_engine"] == "rapid"
+    assert report["maps"][1]["label_detection_engine"] == "tesseract"
+    manifest.write_text('[{"file":"one.tif","ocr_engine":"remote"}]')
     assert (
         main(
             [

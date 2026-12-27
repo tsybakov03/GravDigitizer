@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "gravdigitizer"
-version = "0.2.0"
+version = "0.2.1"
 description = "Automated digitization of geophysical contour maps using Python and computer vision"
 readme = "README.md"
 requires-python = ">=3.10"
@@ -32,6 +32,7 @@ gravdigitizer = "gravdigitizer.cli:main"
 
 [project.optional-dependencies]
 ocr = ["pytesseract>=0.3.10"]
+rapid = ["rapidocr==3.10.1", "onnxruntime==1.32.0"]
 dev = [
     "pytest",
     "ruff",

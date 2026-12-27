@@ -12,6 +12,10 @@ from pathlib import Path
 
 import numpy as np
 
+_PROVISIONAL_SOURCES = frozenset(
+    {"ocr_unsigned", "rapid_ocr_unsigned", "rapid_ocr_review"}
+)
+
 
 @dataclass(frozen=True)
 class LabelAnchor:
@@ -61,9 +65,11 @@ def load_label_anchors(path: str | Path) -> list[LabelAnchor]:
         try:
             if not isinstance(row, dict):
                 raise TypeError("anchor must be an object")
-            if str(row.get("source", "")).strip().lower() == "ocr_unsigned":
+            source = str(row.get("source", "")).strip().lower()
+            if source in _PROVISIONAL_SOURCES:
+                kind = "unsigned OCR" if source == "ocr_unsigned" else "RapidOCR review"
                 raise ValueError(
-                    "provisional unsigned OCR anchor: review its sign and export as manual"
+                    f"provisional {kind} anchor: review its value and sign and export as manual"
                 )
             conf = row.get("confidence", 1.0)
             if conf in ("", None):
@@ -236,20 +242,12 @@ def _deduplicate_anchors(anchors, radius=15.0):
     return sorted(accepted, key=lambda a: (a.y, a.x))
 
 
-def _localized_candidates(
-    clean,
-    pytesseract,
-    *,
-    min_confidence,
-    value_scale,
-    implicit_decimal_places,
-    unsigned_sign,
-    value_range,
-    value_step,
-    timeout,
-    max_groups=1000,
-):
-    """Rotate isolated collinear digit groups for an explicit sign convention."""
+def _localized_patches(clean, *, max_groups=1000, reference_side=None):
+    """Extract oriented three-glyph candidate patches in local pixel units.
+
+    Used by local Tesseract and optional RapidOCR. Sign-like neighboring ink
+    is kept with the candidate; no numerical interpretation happens here.
+    """
     import cv2
     from scipy.spatial import cKDTree
 
@@ -258,8 +256,10 @@ def _localized_candidates(
     spans = np.maximum(height, width)
     area = stats[:, 4]
     density = area / np.maximum(width * height, 1)
-    upper = max(30, min(80, round(max(clean.shape) * 0.013)))
-    lower = max(7, round(max(clean.shape) * 0.0025))
+    if reference_side is None:
+        reference_side = max(clean.shape)
+    upper = max(30, min(80, round(reference_side * 0.013)))
+    lower = max(7, round(reference_side * 0.0025))
     ids = np.flatnonzero(
         (spans >= lower)
         & (spans <= upper)
@@ -270,7 +270,7 @@ def _localized_candidates(
         & (density <= 0.85)
     )
     if len(ids) < 3:
-        return []
+        return [], [], []
     tree = cKDTree(cents[ids])
     candidates = {}
     for j in ids:
@@ -368,6 +368,26 @@ def _localized_candidates(
             possible_signs.append(bool(sign_ids))
             x, y = cents[j]
             locations.append((float(x), float(y)))
+    return patches, locations, possible_signs
+
+
+def _localized_candidates(
+    clean,
+    pytesseract,
+    *,
+    min_confidence,
+    value_scale,
+    implicit_decimal_places,
+    unsigned_sign,
+    value_range,
+    value_step,
+    timeout,
+    max_groups=1000,
+):
+    """Rotate isolated collinear digit groups for an explicit sign convention."""
+    patches, locations, possible_signs = _localized_patches(
+        clean, max_groups=max_groups
+    )
     anchors = []
     cell_width, cell_height, columns = 170, 100, 7
     batch_size = 280
@@ -745,7 +765,7 @@ def assign_labels(
     for anchor in anchors:
         # This source is explicitly review-only. A manually confirmed value
         # must come back as source="manual"; do not trust proximity/confidence.
-        if anchor.source == "ocr_unsigned":
+        if str(anchor.source).strip().lower() in _PROVISIONAL_SOURCES:
             continue
         point = np.array((anchor.x, anchor.y))
         bbox = np.flatnonzero(

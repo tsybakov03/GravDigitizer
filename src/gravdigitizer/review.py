@@ -37,9 +37,10 @@ const DATA = __DATA__;
 const $=id=>document.getElementById(id);
 const mode=DATA.mode; const labelMode=mode==='labels';
 const W=DATA.coordinate_width, H=DATA.coordinate_height;
-let rows=DATA.anchors.map(a=>({...a,approved:false,signConfirmed:a.source!=='ocr_unsigned',
-    signChoice:'',magnitude:a.source==='ocr_unsigned'?Math.abs(a.value):null})), selected=null, zoomFactor=1;
-function signReady(a){return !labelMode || a.source!=='ocr_unsigned' || (a.signConfirmed && (a.signChoice==='-1' || a.signChoice==='1'));}
+function needsSign(a){return a.source==='ocr_unsigned'||a.source==='rapid_ocr_unsigned';}
+let rows=DATA.anchors.map(a=>({...a,approved:false,signConfirmed:!needsSign(a),
+    signChoice:'',magnitude:needsSign(a)?Math.abs(a.value):null})), selected=null, zoomFactor=1;
+function signReady(a){return !labelMode || !needsSign(a) || (a.signConfirmed && (a.signChoice==='-1' || a.signChoice==='1'));}
 function chooseSign(a,choice){a.signChoice=choice;a.signConfirmed=choice==='-1'||choice==='1';a.value=a.signConfirmed?Number(choice)*a.magnitude:a.magnitude;a.approved=false;}
 $('subtitle').textContent=DATA.filename+' · '+mode+' · coordinate grid '+W+' × '+H+' pixels';
 $('mode').textContent=labelMode?'Contour label anchors':'Ground control points (GCPs)';
@@ -67,7 +68,7 @@ checked.onchange=()=>{a.approved=checked.checked&&signReady(a);render()};
 const mid=document.createElement('div');const pos=document.createElement('div');pos.className='pos';pos.textContent=(i+1)+'. Pixel: '+position(a).map(round).join(', ');pos.title='Click to locate anchor';pos.style.cursor='pointer';pos.onclick=()=>{const [x,y]=position(a);const rect=$('image').getBoundingClientRect();$('view').scrollTo({left:Math.max(0,x/W*rect.width-$('view').clientWidth/2),top:Math.max(0,y/H*rect.height-$('view').clientHeight/2),behavior:'smooth'})};mid.append(pos);
 if(labelMode && a.text){const raw=document.createElement('div');raw.className='raw-text';raw.textContent='OCR text: '+a.text+' ('+(a.source||'manual')+')';mid.append(raw);}
 const values=document.createElement('div');values.className='values';
-if(labelMode && a.source==='ocr_unsigned'){
+if(labelMode && needsSign(a)){
   const badge=document.createElement('span');badge.className='sign-unknown';badge.textContent=signReady(a)?'Confirmed sign: '+(a.signChoice==='-1'?'−':'+'):'SIGN UNKNOWN';values.append(badge);
   numberBox('magnitude',a,values);
   const sign=document.createElement('select');sign.setAttribute('aria-label','Confirm physical sign');for(const [key,text] of [['','Select sign…'],['-1','− Negative'],['1','+ Positive']]){const opt=document.createElement('option');opt.value=key;opt.textContent=text;sign.append(opt)}sign.value=a.signChoice;sign.onchange=()=>{chooseSign(a,sign.value);render()};values.append(sign);
@@ -107,7 +108,7 @@ def _load_review_anchors(path: Path):
                 raise TypeError("anchor must be an object")
             source = str(row.get("source") or "manual").strip().lower()
             value = float(str(row["value"]).replace(",", "."))
-            if source == "ocr_unsigned" and value < 0:
+            if source in {"ocr_unsigned", "rapid_ocr_unsigned"} and value < 0:
                 raise ValueError("unsigned OCR magnitude cannot be negative")
             confidence = (
                 1.0 if row.get("confidence") in (None, "") else float(row["confidence"])

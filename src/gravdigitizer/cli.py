@@ -95,6 +95,12 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     mode.add_argument("--no-ocr", action="store_true")
     l.add_argument(
+        "--ocr-engine",
+        choices=("tesseract", "rapid"),
+        default="tesseract",
+        help="local OCR engine; rapid is optional and review-only, never automatic assignment",
+    )
+    l.add_argument(
         "--ocr-confidence",
         type=float,
         default=0.8,
@@ -200,6 +206,33 @@ def _build_parser() -> argparse.ArgumentParser:
     )
     merge.add_argument("--max-angle-deg", type=float, default=25.0)
     merge.add_argument("--overwrite", action="store_true")
+    qc = sub.add_parser(
+        "qc",
+        help="read-only geometry/schema/quality audit; flags are review suggestions",
+    )
+    qc.add_argument("vector", type=Path, help="input Shapefile/GeoPackage")
+    qc.add_argument(
+        "--output",
+        type=Path,
+        required=True,
+        help="JSON audit report (not a filtered vector)",
+    )
+    qc.add_argument("--short-length-m", type=float, default=50.0)
+    qc.add_argument("--long-length-m", type=float, default=10000.0)
+    qc.add_argument(
+        "--near-distance-m",
+        type=float,
+        default=15.0,
+        help="near-coincidence threshold (0 disables)",
+    )
+    qc.add_argument("--near-length-ratio", type=float, default=0.85)
+    qc.add_argument("--confidence-threshold", type=float, default=0.5)
+    qc.add_argument(
+        "--expect-sheet",
+        action="append",
+        default=None,
+        help="expected physical sheet ID; repeat as needed",
+    )
     review = sub.add_parser(
         "review",
         help="create an offline browser tool to click/approve label anchors or GCPs",
@@ -283,6 +316,7 @@ def _manifest_entries(path, files, options):
         "implicit_decimal_places",
         "use_ocr",
         "review_confidence",
+        "ocr_engine",
         "crs",
         "gcps",
         "roi",
@@ -334,6 +368,11 @@ def _manifest_entries(path, files, options):
             or not 0 <= overrides["implicit_decimal_places"] <= 6
         ):
             raise ValueError(f"Invalid implicit_decimal_places for {name}")
+        if "ocr_engine" in overrides and overrides["ocr_engine"] not in (
+            "tesseract",
+            "rapid",
+        ):
+            raise ValueError(f"Invalid ocr_engine for {name}; use tesseract or rapid")
         if (
             "review_confidence" in overrides
             and overrides["review_confidence"] is not None
@@ -481,6 +520,7 @@ def _digitize(args):
             max_dimension=args.max_dimension or None,
             labels_file=args.labels,
             use_ocr=not args.no_ocr,
+            ocr_engine=args.ocr_engine,
             ocr_confidence=args.ocr_confidence,
             review_confidence=args.review_confidence,
             label_distance=args.label_distance,
@@ -768,6 +808,53 @@ def _merge(args):
         return 2
 
 
+def _qc(args):
+    import json
+
+    from gravdigitizer.pipeline import write_report
+    from gravdigitizer.qc import audit_contours
+
+    try:
+        if not args.vector.is_file():
+            raise FileNotFoundError(args.vector)
+        if args.output.suffix.lower() != ".json":
+            raise ValueError("QC report must end in .json")
+        if args.output.resolve() in {
+            args.vector.resolve(),
+            args.vector.with_suffix(".provenance.json").resolve(),
+        }:
+            raise ValueError(
+                "QC report cannot overwrite vector input or its provenance"
+            )
+        result = audit_contours(
+            args.vector,
+            short_length_m=args.short_length_m,
+            long_length_m=args.long_length_m,
+            near_distance_m=args.near_distance_m,
+            near_length_ratio=args.near_length_ratio,
+            confidence_threshold=args.confidence_threshold,
+            expected_sheets=args.expect_sheet,
+        )
+        write_report(args.output, result)
+        print(
+            json.dumps(
+                {
+                    "feature_count": result.get("feature_count"),
+                    "flag_counts": result.get("flag_counts"),
+                    "missing_fields": result.get("missing_fields"),
+                    "report": str(args.output),
+                },
+                ensure_ascii=False,
+                indent=2,
+                allow_nan=False,
+            )
+        )
+        return 0
+    except (OSError, ValueError, TypeError, RuntimeError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 2
+
+
 def _review(args):
     from gravdigitizer.pipeline import load_gcps
     from gravdigitizer.review import create_review
@@ -803,4 +890,6 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _review(args)
     if args.command == "merge":
         return _merge(args)
+    if args.command == "qc":
+        return _qc(args)
     return _evaluate(args)

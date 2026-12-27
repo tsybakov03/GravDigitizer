@@ -17,3 +17,20 @@ jobs:
         run: python -m pip install -e ".[dev,ocr]"
       - name: Test
         run: python -m pytest -q
+  rapid_optional:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install optional local OCR backend
+        run: python -m pip install -e ".[dev,rapid]"
+      - name: Import-only OCR smoke (no model execution)
+        run: python -c "import rapidocr, onnxruntime; from gravdigitizer.rapid_ocr import detect_rapid_review_anchors; print('RapidOCR imports available')"
+      - name: Optional backend synthetic recognition policy tests
+        run: python -m pytest -q tests/test_rapid_ocr.py
