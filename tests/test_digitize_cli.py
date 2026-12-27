@@ -1,5 +1,6 @@
 """Synthetic end-to-end CLI checks; no private data fixtures."""
 
+import hashlib
 import json
 from pathlib import Path
 
@@ -160,6 +161,8 @@ def test_gcps_target_crs_evaluate(tmp_path):
         == 0
     )
     assert gpd.read_file(out).crs.to_epsg() == 4326
+    report = json.loads(out.with_suffix(".report.json").read_text())["maps"][0]
+    assert report["gcp_input_sha256"] == hashlib.sha256(gcps.read_bytes()).hexdigest()
     metrics = tmp_path / "metrics.json"
     assert main(["evaluate", str(out), str(out), "--output", str(metrics)]) == 0
     assert json.loads(metrics.read_text())["recall"] == 1.0
@@ -577,6 +580,11 @@ def test_manifest_gcp_inline_and_relative_controls(tmp_path):
     report = json.loads((out / "report.json").read_text())
     first, second = report["maps"]
     assert first["gcp_input_count"] == 3 and first["gcp_input_source"] == "inline"
+    assert first["gcp_input_sha256"] is None
+    assert (
+        second["gcp_input_sha256"]
+        == hashlib.sha256((controls / "two.csv").read_bytes()).hexdigest()
+    )
     assert (
         second["gcp_input_count"] == 3
         and Path(second["gcp_input_source"]) == controls / "two.csv"
@@ -2029,3 +2037,42 @@ def test_hydro_manifest_relative_paths_and_per_sheet_verification(
         )
         == 2
     )
+
+
+def test_gcp_file_changed_during_digitize_refused(tmp_path, monkeypatch):
+    from gravdigitizer import contours
+
+    raw = tmp_path / "unbound.tif"
+    _image(raw, False)
+    gcps = tmp_path / "controls.json"
+    gcps.write_text(
+        "[[0,0,500005,6999995],[100,0,501005,6999995],[0,100,500005,6998995]]"
+    )
+    original = contours.extract_contours
+
+    def changed(*args, **kwargs):
+        result = original(*args, **kwargs)
+        gcps.write_text(gcps.read_text() + " ")
+        return result
+
+    monkeypatch.setattr(contours, "extract_contours", changed)
+    out = tmp_path / "new.gpkg"
+    assert (
+        main(
+            [
+                "digitize",
+                str(raw),
+                "--output",
+                str(out),
+                "--gcps",
+                str(gcps),
+                "--crs",
+                "EPSG:32650",
+                "--no-ocr",
+                "--no-auto-frame",
+                "--keep-grid",
+            ]
+        )
+        == 1
+    )
+    assert not out.exists()

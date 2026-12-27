@@ -15,7 +15,14 @@ from gravdigitizer.georef import load_raster
 from gravdigitizer.restore_gaps import file_hash, geometry_hash, row_hash
 
 
-def fixture(tmp_path, *, conflict=False, crossing=False, unmasked_crossing=False):
+def fixture(
+    tmp_path,
+    *,
+    conflict=False,
+    crossing=False,
+    unmasked_crossing=False,
+    external_gcps=False,
+):
     raw = tmp_path / "scan.tif"
     aff = from_origin(100000, 7000000, 5, 5)
     crs = "EPSG:28420"
@@ -27,7 +34,7 @@ def fixture(tmp_path, *, conflict=False, crossing=False, unmasked_crossing=False
         height=128,
         count=1,
         dtype="uint8",
-        transform=aff,
+        transform=from_origin(200000, 7000000, 5, 5) if external_gcps else aff,
         crs=crs,
     ) as ds:
         ds.write(np.full((128, 128), 255, dtype=np.uint8), 1)
@@ -97,6 +104,22 @@ def fixture(tmp_path, *, conflict=False, crossing=False, unmasked_crossing=False
         "crs": crs,
         "output_crs": crs,
     }
+    controls = tmp_path / "saved_controls.json"
+    if external_gcps:
+        controls.write_text(
+            json.dumps(
+                [
+                    [col, row, *world((col, row))]
+                    for col, row in [(0, 0), (127, 0), (0, 127), (127, 127)]
+                ]
+            )
+        )
+        r.update(
+            gcp_input_count=4,
+            gcp_input_source=str(controls),
+            georef_source="explicit_gcps",
+            gcp_rmse_native_units=0.0,
+        )
     report_path.write_text(json.dumps({"maps": [r]}))
     csv_path = tmp_path / "gap.csv"
     row = {
@@ -151,6 +174,9 @@ def fixture(tmp_path, *, conflict=False, crossing=False, unmasked_crossing=False
         "textmask_sha256": file_hash(textmask),
         **{k + "_fingerprint": v for k, v in fps.items()},
     }
+    if external_gcps:
+        source["paths"]["gcps"] = controls.name
+        source["gcp_sha256"] = file_hash(controls)
     approval = {
         "proposal_index": 0,
         "gap_row_sha256": row_hash(row),
@@ -286,3 +312,167 @@ def test_invalid_plan_has_no_partial_write(tmp_path, kind):
         assert (tmp_path / "new.gpkg").read_bytes() == b"existing"
     else:
         assert not (tmp_path / "new.gpkg").exists()
+
+
+def test_external_saved_gcps_restore_exact_native_coordinates(tmp_path):
+    plan, main_path, *_ = fixture(tmp_path, external_gcps=True)
+    assert run(tmp_path, plan) == 0
+    audit = json.loads((tmp_path / "new.gap_restored.json").read_text())
+    assert audit["source"]["gcps"] == plan["source"]["gcp_sha256"]
+    assert layer_fingerprint(main_path) == plan["source"]["main_fingerprint"]
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "missing",
+        "stale",
+        "changed_affine",
+        "wrong_name",
+        "wrong_count",
+        "inline",
+        "wrong_report_digest",
+        "wrong_crs",
+    ],
+)
+def test_external_saved_gcps_rejected_safely(tmp_path, kind):
+    plan, *_ = fixture(tmp_path, external_gcps=True)
+    source = plan["source"]
+    path = tmp_path / source["paths"]["gcps"]
+    report_path = tmp_path / source["paths"]["report"]
+    report = json.loads(report_path.read_text())
+    r = report["maps"][0]
+    if kind == "missing":
+        source["paths"].pop("gcps")
+        source.pop("gcp_sha256")
+    elif kind == "stale":
+        path.write_text(path.read_text() + " ")
+    elif kind == "changed_affine":
+        rows = json.loads(path.read_text())
+        rows[0][2] += 100
+        path.write_text(json.dumps(rows))
+        source["gcp_sha256"] = file_hash(path)
+    elif kind == "wrong_name":
+        altered = tmp_path / "other_controls.json"
+        altered.write_bytes(path.read_bytes())
+        source["paths"]["gcps"] = altered.name
+    elif kind == "wrong_count":
+        r["gcp_input_count"] = 3
+    elif kind == "inline":
+        r["gcp_input_source"] = "inline"
+    elif kind == "wrong_report_digest":
+        r["gcp_input_sha256"] = "a" * 64
+    elif kind == "wrong_crs":
+        source["working_crs_wkt"] = "EPSG:28419"
+    report_path.write_text(json.dumps(report))
+    source["run_report_sha256"] = file_hash(report_path)
+    assert run(tmp_path, plan) == 2
+    assert not (tmp_path / "new.gpkg").exists()
+    assert not (tmp_path / "new.gap_restored.json").exists()
+
+
+def test_extraneous_gcps_refused_for_native_metadata_run(tmp_path):
+    plan, *_ = fixture(tmp_path)
+    path = tmp_path / "controls.json"
+    path.write_text("[]")
+    plan["source"]["paths"]["gcps"] = path.name
+    plan["source"]["gcp_sha256"] = file_hash(path)
+    assert run(tmp_path, plan) == 2
+    assert not (tmp_path / "new.gpkg").exists()
+
+
+def test_missing_historical_gcp_proof_rejected(tmp_path):
+    plan, *_ = fixture(tmp_path, external_gcps=True)
+    s = plan["source"]
+    report_path = tmp_path / s["paths"]["report"]
+    report = json.loads(report_path.read_text())
+    report["maps"][0]["gcp_input_source"] = str(
+        tmp_path / "gone" / "saved_controls.json"
+    )
+    report_path.write_text(json.dumps(report))
+    s["run_report_sha256"] = file_hash(report_path)
+    assert run(tmp_path, plan) == 2
+    assert not (tmp_path / "new.gpkg").exists()
+
+
+def test_new_report_digest_permits_exact_moved_gcp_file(tmp_path):
+    plan, *_ = fixture(tmp_path, external_gcps=True)
+    s = plan["source"]
+    report_path = tmp_path / s["paths"]["report"]
+    report = json.loads(report_path.read_text())
+    report["maps"][0]["gcp_input_source"] = str(
+        tmp_path / "gone" / "saved_controls.json"
+    )
+    report["maps"][0]["gcp_input_sha256"] = s["gcp_sha256"]
+    report_path.write_text(json.dumps(report))
+    s["run_report_sha256"] = file_hash(report_path)
+    assert run(tmp_path, plan) == 0
+
+
+def test_same_affine_checkerboard_controls_different_rmse_rejected(tmp_path):
+    plan, *_ = fixture(tmp_path, external_gcps=True)
+    s = plan["source"]
+    controls = tmp_path / s["paths"]["gcps"]
+    rows = json.loads(controls.read_text())
+    for row, delta in zip(rows, [100, -100, -100, 100]):
+        row[2] += delta
+    controls.write_text(json.dumps(rows))
+    s["gcp_sha256"] = file_hash(controls)
+    assert run(tmp_path, plan) == 2
+    assert not (tmp_path / "new.gpkg").exists()
+
+
+def test_gcp_parser_digest_must_match_bound_bytes(tmp_path, monkeypatch):
+    from gravdigitizer import pipeline
+
+    plan, *_ = fixture(tmp_path, external_gcps=True)
+    original = pipeline.load_gcps_with_hash
+
+    def changed(path):
+        gcps, _ = original(path)
+        return gcps, "a" * 64
+
+    monkeypatch.setattr(pipeline, "load_gcps_with_hash", changed)
+    assert run(tmp_path, plan) == 2
+    assert not (tmp_path / "new.gpkg").exists()
+
+
+@pytest.mark.parametrize("delta,expected", [(5e-9, 0), (1e-3, 2)])
+def test_recomputed_affine_rounding_only(tmp_path, monkeypatch, delta, expected):
+    from dataclasses import replace
+
+    from affine import Affine
+
+    from gravdigitizer import restore_gaps
+
+    plan, *_ = fixture(tmp_path, external_gcps=True)
+    original = restore_gaps.load_raster
+
+    def rounded(*args, **kwargs):
+        raster = original(*args, **kwargs)
+        a, b, c, d, e, f = tuple(raster.transform)[:6]
+        geo = replace(raster.geo, transform=Affine(a, b, c + delta, d, e, f))
+        return replace(raster, geo=geo)
+
+    monkeypatch.setattr(restore_gaps, "load_raster", rounded)
+    assert run(tmp_path, plan) == expected
+    assert (tmp_path / "new.gpkg").exists() == (expected == 0)
+
+
+def test_recomputed_affine_large_translation_ulp_guard():
+    from gravdigitizer.restore_gaps import _recomputed_affine_matches
+
+    expected = [6.37, 0.11, 19600128.89928506, 0.11, -6.38, 6975014.247135726]
+    actual = expected.copy()
+    actual[2] += 1.49e-8
+    assert _recomputed_affine_matches(actual, expected)
+    actual[2] += 1e-7
+    assert not _recomputed_affine_matches(actual, expected)
+    actual = expected.copy()
+    actual[2] = float("nan")
+    assert not _recomputed_affine_matches(actual, expected)
+    huge = [1, 0, 1e12, 0, -1, 1e12]
+    shifted = huge.copy()
+    shifted[2] += np.spacing(huge[2])
+    assert not _recomputed_affine_matches(shifted, huge)  # cap still applies
+    assert not _recomputed_affine_matches([1, 0, float("inf"), 0, -1, 0], huge)

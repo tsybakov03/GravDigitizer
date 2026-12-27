@@ -409,7 +409,7 @@ def _manifest_entries(path, files, options):
 
     from rasterio.crs import CRS
 
-    from gravdigitizer.pipeline import load_gcps, parse_gcps
+    from gravdigitizer.pipeline import load_gcps_with_hash, parse_gcps
 
     entries = json.loads(path.read_text(encoding="utf-8-sig"))
     if isinstance(entries, dict):
@@ -522,15 +522,19 @@ def _manifest_entries(path, files, options):
             if isinstance(value, str) and value.strip():
                 gcp_path = path.parent / value
                 try:
-                    overrides["gcps"] = load_gcps(gcp_path)
+                    overrides["gcps"], overrides["gcps_source_sha256"] = (
+                        load_gcps_with_hash(gcp_path)
+                    )
                 except (ValueError, OSError) as error:
                     raise ValueError(f"Invalid GCP file for {name}: {error}") from error
                 overrides["gcps_source"] = gcp_path
             elif isinstance(value, list):
                 overrides["gcps"] = parse_gcps(value)
                 overrides["gcps_source"] = None
+                overrides["gcps_source_sha256"] = None
             elif value is None:
                 overrides["gcps_source"] = None
+                overrides["gcps_source_sha256"] = None
             else:
                 raise ValueError(
                     f"GCPs for {name} must be an inline array, relative CSV/JSON path, or null"
@@ -672,7 +676,7 @@ def _digitize(args):
     from gravdigitizer.pipeline import (
         DigitizeOptions,
         digitize_raster,
-        load_gcps,
+        load_gcps_with_hash,
         write_report,
     )
 
@@ -788,11 +792,15 @@ def _digitize(args):
         for p in (args.register_reference, args.labels, args.world_file, args.gcps):
             if p is not None and not p.is_file():
                 raise ValueError(f"File does not exist: {p}")
+        saved_gcps, saved_gcp_digest = (
+            load_gcps_with_hash(args.gcps) if args.gcps else (None, None)
+        )
         options = DigitizeOptions(
             crs=args.crs,
             target_crs=args.target_crs,
-            gcps=load_gcps(args.gcps) if args.gcps else None,
+            gcps=saved_gcps,
             gcps_source=args.gcps,
+            gcps_source_sha256=saved_gcp_digest,
             world_file=args.world_file,
             roi=tuple(args.roi) if args.roi else None,
             min_length_px=args.min_length,

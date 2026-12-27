@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import math
 from collections import Counter
@@ -19,6 +20,7 @@ class DigitizeOptions:
     target_crs: str | None = None
     gcps: list[tuple[float, float, float, float]] | None = None
     gcps_source: Path | None = None
+    gcps_source_sha256: str | None = None
     world_file: Path | None = None
     roi: tuple[int, int, int, int] | None = None
     min_length_px: float = 30.0
@@ -97,17 +99,31 @@ def parse_gcps(rows: Any) -> list[tuple[float, float, float, float]]:
     return result
 
 
-def load_gcps(path: Path) -> list[tuple[float, float, float, float]]:
-    """CSV (col,row,x,y) or JSON list of rows/objects. Source pixel centers."""
+def load_gcps_with_hash(
+    path: Path,
+) -> tuple[list[tuple[float, float, float, float]], str]:
+    """Parse exact saved UTF-8 bytes and bind their SHA-256; reject concurrent edits."""
     path = Path(path)
+    data = path.read_bytes()
+    digest = hashlib.sha256(data).hexdigest()
+    text = data.decode("utf-8-sig")
     if path.suffix.casefold() == ".json":
-        rows = json.loads(path.read_text(encoding="utf-8-sig"))
+        rows = json.loads(text)
     elif path.suffix.casefold() == ".csv":
-        with path.open(newline="", encoding="utf-8-sig") as file:
-            rows = list(csv.DictReader(file))
+        import io
+
+        rows = list(csv.DictReader(io.StringIO(text, newline="")))
     else:
         raise ValueError("GCP file must end in .csv or .json")
-    return parse_gcps(rows)
+    parsed = parse_gcps(rows)
+    if hashlib.sha256(path.read_bytes()).hexdigest() != digest:
+        raise ValueError("GCP file changed during parsing")
+    return parsed, digest
+
+
+def load_gcps(path: Path) -> list[tuple[float, float, float, float]]:
+    """CSV (col,row,x,y) or JSON list of rows/objects. Source pixel centers."""
+    return load_gcps_with_hash(path)[0]
 
 
 def _check_output(path, options):
@@ -347,6 +363,16 @@ def digitize_raster(
             for p in generated
         ):
             raise ValueError("Output basename collides with local hydrographic source")
+    gcp_digest = None
+    if options.gcps_source is not None:
+        saved_gcps, gcp_digest = load_gcps_with_hash(options.gcps_source)
+        if saved_gcps != list(options.gcps or []) or (
+            options.gcps_source_sha256 is not None
+            and options.gcps_source_sha256 != gcp_digest
+        ):
+            raise ValueError("Saved GCP file changed since digitize controls were read")
+    elif options.gcps_source_sha256 is not None:
+        raise ValueError("GCP source digest requires a saved GCP file")
     raster = load_raster(
         input_path,
         gcps=options.gcps,
@@ -373,6 +399,7 @@ def digitize_raster(
         "resampled": bool(getattr(raster, "resampled", False)),
         "working_pixel_coordinates": True,
         "gcp_input_count": len(options.gcps or []),
+        "gcp_input_sha256": gcp_digest,
         "gcp_input_source": str(options.gcps_source)
         if options.gcps_source is not None
         else ("inline" if options.gcps else None),
@@ -1319,6 +1346,10 @@ def digitize_raster(
         )
         for contour, assignment in zip(contours, assignments, strict=True)
     ]
+    if options.gcps_source is not None and (
+        hashlib.sha256(Path(options.gcps_source).read_bytes()).hexdigest() != gcp_digest
+    ):
+        raise ValueError("Saved GCP file changed during digitization")
     output_path.parent.mkdir(parents=True, exist_ok=True)
     written = export_contours(output_path, features, crs=crs if referenced else None)
     report.update(status="completed", output=str(written))

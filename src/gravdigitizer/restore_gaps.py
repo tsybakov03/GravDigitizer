@@ -15,7 +15,7 @@ import geopandas as gpd
 import numpy as np
 import pandas as pd
 from affine import Affine
-from pyproj import CRS, Transformer, network
+from pyproj import CRS, network
 from shapely import get_coordinates
 from shapely.geometry import LineString, Point, Polygon, box
 
@@ -89,6 +89,178 @@ def _vector(path):
     return frame.set_index("Id", drop=False)
 
 
+def raster_sidecar_hashes(raster_path):
+    """Fingerprint all existing same-stem and appended raster sidecars."""
+    path = Path(raster_path).resolve()
+    return {
+        p.name: file_hash(p)
+        for p in path.parent.iterdir()
+        if p.is_file()
+        and p != path
+        and (
+            p.stem.casefold() == path.stem.casefold()
+            or p.name.casefold().startswith(path.name.casefold() + ".")
+        )
+        and p.suffix.lower() not in {".tif", ".tiff", ".png", ".jpg", ".jpeg"}
+    }
+
+
+def _recomputed_affine_matches(reconstructed, expected):
+    """Bound floating-point coefficient rounding; never relax above 1e-7."""
+    actual = np.asarray(reconstructed, dtype=float)
+    wanted = np.asarray(expected, dtype=float)
+    if (
+        actual.shape != (6,)
+        or wanted.shape != (6,)
+        or not (np.isfinite(actual).all() and np.isfinite(wanted).all())
+    ):
+        return False
+    with np.errstate(over="ignore", invalid="ignore"):
+        tolerance = np.minimum(1e-7, np.maximum(1e-8, 8 * np.abs(np.spacing(wanted))))
+        return bool(np.all(np.abs(actual - wanted) <= tolerance))
+
+
+def reproduce_restoration_raster(raster_path, source, report, *, gcps_path=None):
+    """Read-only reproduction of native working pixels and saved georeference.
+
+    For historical external GCP runs, the plan must bind the saved control file
+    by SHA-256 and reproduce the report's exact control count, affine and CRS.
+    Older reports without a digest require the reported original file to
+    remain available with matching bytes. Inline GCP runs are not
+    supported because no saved source exists to bind independently.
+    """
+    from gravdigitizer.pipeline import load_gcps_with_hash
+
+    path = Path(raster_path).resolve()
+    _require(
+        path.suffix.lower() in {".tif", ".tiff", ".png", ".jpg", ".jpeg"},
+        "Expected local raster",
+    )
+    with path.open("rb") as stream:
+        magic = stream.read(8)
+    _require(
+        magic.startswith(
+            (
+                b"II*\x00",
+                b"MM\x00*",
+                b"II+\x00",
+                b"MM\x00+",
+                b"\x89PNG\r\n\x1a\n",
+                b"\xff\xd8",
+            )
+        ),
+        "Expected actual local raster bytes, not a virtual dataset",
+    )
+    _require(
+        not network.is_network_enabled(), "Disable PROJ network before restoration"
+    )
+    _require(
+        source["coordinate_space"] == "working_pixel_centers_x_col_y_row"
+        and source["rectified"] is False
+        and source["resampled"] is False
+        and report["rectified"] is False
+        and report["resampled"] is False
+        and report["georef_approximate"] is False,
+        "Restoration requires native nonrectified, nonresampled raster",
+    )
+    _require(
+        path.name == source["raster"] == Path(report["input"]).name
+        and file_hash(path) == source["raw_raster_sha256"]
+        and raster_sidecar_hashes(path) == source["source_sidecar_hashes"],
+        "Stale raster or sidecar fingerprint",
+    )
+    count = report.get("gcp_input_count", 0)
+    recorded = report.get("gcp_input_source")
+    external = report.get("georef_source") == "explicit_gcps" or count != 0
+    if external:
+        _require(
+            type(count) is int
+            and count >= 3
+            and isinstance(recorded, str)
+            and recorded != "inline"
+            and report.get("georef_source") == "explicit_gcps",
+            "External GCP run must name a saved control file",
+        )
+        _require(
+            gcps_path is not None and source.get("gcp_sha256"),
+            "Explicit GCP run requires saved GCP path and SHA-256",
+        )
+        control = Path(gcps_path).resolve()
+        _require(
+            control.suffix.lower() in {".csv", ".json"}
+            and control.is_file()
+            and control.name == Path(recorded).name,
+            "Saved GCP file does not match report source name",
+        )
+        digest = file_hash(control)
+        _require(digest == source["gcp_sha256"], "Stale GCP fingerprint")
+        original = Path(recorded)
+        _require(
+            not original.is_file() or file_hash(original) == digest,
+            "Saved GCP bytes differ from reported original file",
+        )
+        historical_digest = report.get("gcp_input_sha256")
+        _require(
+            historical_digest is not None or original.is_file(),
+            "Historical run has no GCP digest and original file is unavailable; rerun digitize with saved controls",
+        )
+        _require(
+            historical_digest is None or historical_digest == digest,
+            "Saved GCP bytes differ from run report digest",
+        )
+        gcps, parsed_digest = load_gcps_with_hash(control)
+        _require(parsed_digest == digest, "Saved GCP bytes changed during parse")
+        _require(len(gcps) == count, "Saved GCP count differs from run report")
+        raster = load_raster(path, gcps=gcps, crs=report["crs"])
+        _require(
+            raster.source == "explicit_gcps" and file_hash(control) == digest,
+            "GCP georeference not reproduced or GCP file changed",
+        )
+        saved_rmse = report.get("gcp_rmse_native_units")
+        actual_rmse = raster.geo.gcp_rmse
+        _require(
+            isinstance(saved_rmse, (int, float))
+            and not isinstance(saved_rmse, bool)
+            and math.isfinite(saved_rmse)
+            and saved_rmse >= 0
+            and actual_rmse is not None
+            and math.isfinite(actual_rmse)
+            and math.isclose(actual_rmse, saved_rmse, rel_tol=0, abs_tol=1e-6),
+            "GCP fit RMSE differs from run report; rerun digitize with saved controls",
+        )
+    else:
+        _require(
+            gcps_path is None and not source.get("gcp_sha256") and recorded is None,
+            "Unexpected GCP file for a run without explicit GCPs",
+        )
+        raster = load_raster(path)
+    # Independent least-squares recomputation can differ by a few floating-point
+    # ULPs across BLAS builds; allow up to eight ULPs, bounded by 1e-7
+    # native units. The stored report-v-plan check remains tighter.
+    _require(
+        raster.crs is not None
+        and raster.georeferenced
+        and not raster.approximate
+        and not raster.rectified
+        and not raster.resampled
+        and raster.width == source["working_width"] == report["width"]
+        and raster.height == source["working_height"] == report["height"]
+        and _recomputed_affine_matches(
+            tuple(raster.transform)[:6], source["working_affine"]
+        )
+        and np.allclose(
+            report["transform"], source["working_affine"], rtol=0, atol=1e-8
+        )
+        and CRS.from_user_input(raster.crs)
+        == CRS.from_user_input(source["working_crs_wkt"])
+        == CRS.from_user_input(report["crs"])
+        and hashlib.sha256(raster.image.tobytes()).hexdigest()
+        == source["working_raster_sha256"],
+        "Cannot reproduce approved working raster/transform",
+    )
+    return raster
+
+
 def apply_gap_restorations(plan_path, output, audit_path):
     """Apply a complete explicitly approved v1 plan to a fresh GeoPackage.
 
@@ -124,6 +296,8 @@ def apply_gap_restorations(plan_path, output, audit_path):
             "textmask",
         )
     }
+    if "gcps" in s["paths"]:
+        paths["gcps"] = (plan_path.parent / s["paths"]["gcps"]).resolve()
     _require(len(set(paths.values())) == len(paths), "Source paths must be distinct")
     _require(
         s["coordinate_space"] == "working_pixel_centers_x_col_y_row"
@@ -131,41 +305,7 @@ def apply_gap_restorations(plan_path, output, audit_path):
         and s["resampled"] is False,
         "V1 requires native nonrectified, nonresampled raster",
     )
-    _require(
-        paths["raster"].suffix.lower() in {".tif", ".tiff", ".png", ".jpg", ".jpeg"},
-        "Expected local raster",
-    )
-
-    with paths["raster"].open("rb") as stream:
-        magic = stream.read(8)
-    _require(
-        magic.startswith(
-            (
-                b"II*\x00",
-                b"MM\x00*",
-                b"II+\x00",
-                b"MM\x00+",
-                b"\x89PNG\r\n\x1a\n",
-                b"\xff\xd8",
-            )
-        ),
-        "Expected actual local raster bytes, not a virtual dataset",
-    )
-
-    def raster_sidecars():
-        return {
-            p.name: file_hash(p)
-            for p in paths["raster"].parent.iterdir()
-            if p.is_file()
-            and p != paths["raster"]
-            and (
-                p.stem.casefold() == paths["raster"].stem.casefold()
-                or p.name.casefold().startswith(paths["raster"].name.casefold() + ".")
-            )
-            and p.suffix.lower() not in {".tif", ".tiff", ".png", ".jpg", ".jpeg"}
-        }
-
-    sidecars = raster_sidecars()
+    sidecars = raster_sidecar_hashes(paths["raster"])
 
     def fingerprints():
         return {
@@ -187,6 +327,8 @@ def apply_gap_restorations(plan_path, output, audit_path):
         "gap_csv": s["gap_csv_sha256"],
         "textmask": s["textmask_sha256"],
     }
+    if "gcps" in paths:
+        expected["gcps"] = s["gcp_sha256"]
     _require(
         snapshot == expected and sidecars == s["source_sidecar_hashes"],
         "Stale source fingerprint or sidecar",
@@ -230,24 +372,8 @@ def apply_gap_restorations(plan_path, output, audit_path):
         r["gap_ocr_review"]["unmasked_fingerprint"] == snapshot["unmasked"],
         "Report does not bind unmasked layer",
     )
-    raster = load_raster(paths["raster"])
-    _require(
-        raster.crs is not None
-        and raster.georeferenced
-        and not raster.approximate
-        and not raster.rectified
-        and raster.width == s["working_width"] == r["width"]
-        and raster.height == s["working_height"] == r["height"]
-        and np.allclose(
-            tuple(raster.transform)[:6], s["working_affine"], rtol=0, atol=1e-8
-        )
-        and np.allclose(r["transform"], s["working_affine"], rtol=0, atol=1e-8)
-        and CRS.from_user_input(raster.crs)
-        == CRS.from_user_input(s["working_crs_wkt"])
-        == CRS.from_user_input(r["crs"])
-        and hashlib.sha256(raster.image.tobytes()).hexdigest()
-        == s["working_raster_sha256"],
-        "Cannot reproduce approved working raster/transform",
+    raster = reproduce_restoration_raster(
+        paths["raster"], s, r, gcps_path=paths.get("gcps")
     )
     main, review, unmasked = (_vector(paths[k]) for k in ("main", "review", "unmasked"))
     crs = CRS.from_user_input(main.crs)
@@ -260,19 +386,21 @@ def apply_gap_restorations(plan_path, output, audit_path):
         and crs.is_projected,
         "Invalid or mismatched projected CRS",
     )
-    forward = Transformer.from_crs(
-        raster.crs, crs, always_xy=True, allow_ballpark=False
-    )
-    backward = Transformer.from_crs(
-        crs, raster.crs, always_xy=True, allow_ballpark=False
-    )
+    # Reuse the same offline, known-accuracy operation guard as hydro review.
+    from gravdigitizer.hydro_overlay import _operation
+
+    native_crs = CRS.from_user_input(raster.crs)
+    forward, forward_operation = _operation(native_crs, crs)
+    backward, backward_operation = _operation(crs, native_crs)
     aff = Affine(*s["working_affine"])
 
     def to_world(p):
-        return forward.transform(*(aff * tuple(_xy(p) + 0.5)), errcheck=True)
+        native = aff * tuple(_xy(p) + 0.5)
+        return native if forward is None else forward.transform(*native, errcheck=True)
 
     def to_pixel(p):
-        return np.asarray(~aff * backward.transform(*p, errcheck=True)) - 0.5
+        native = p if backward is None else backward.transform(*p, errcheck=True)
+        return np.asarray(~aff * native) - 0.5
 
     with paths["gap_csv"].open(encoding="utf-8-sig", newline="") as stream:
         rows = list(csv.DictReader(stream))
@@ -595,7 +723,7 @@ def apply_gap_restorations(plan_path, output, audit_path):
         _require(
             fingerprints() == snapshot
             and file_hash(plan_path) == plan_hash
-            and raster_sidecars() == sidecars,
+            and raster_sidecar_hashes(paths["raster"]) == sidecars,
             "Source changed during validation",
         )
 
@@ -605,6 +733,8 @@ def apply_gap_restorations(plan_path, output, audit_path):
         "source": snapshot,
         "source_paths": {k: str(v) for k, v in paths.items()},
         "source_sidecar_hashes": sidecars,
+        "forward_coordinate_operation": forward_operation,
+        "backward_coordinate_operation": backward_operation,
         "output": str(output),
         "plan_sha256": plan_hash,
         "input_count": len(main),
