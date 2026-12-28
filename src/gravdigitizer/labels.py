@@ -242,15 +242,33 @@ def _deduplicate_anchors(anchors, radius=15.0):
     return sorted(accepted, key=lambda a: (a.y, a.x))
 
 
-def _localized_patches(clean, *, max_groups=1000, reference_side=None):
+def _localized_patches(
+    clean, *, max_groups=1000, reference_side=None, core_bounds=None
+):
     """Extract oriented three-glyph candidate patches in local pixel units.
 
     Used by local Tesseract and optional RapidOCR. Sign-like neighboring ink
     is kept with the candidate; no numerical interpretation happens here.
+    Optional half-open local core bounds filter the middle-component centroid
+    before the rank budget. Context outside this core contributes glyph ink
+    but cannot consume the owning tile's proposal quota.
     """
     import cv2
     from scipy.spatial import cKDTree
 
+    if core_bounds is not None:
+        if (
+            not isinstance(core_bounds, (tuple, list))
+            or len(core_bounds) != 4
+            or any(type(v) is not int for v in core_bounds)
+        ):
+            raise ValueError("core_bounds must be four integer local coordinates")
+        cx0, cy0, cx1, cy1 = core_bounds
+        h, w = clean.shape[:2]
+        if not (0 <= cx0 < cx1 <= w and 0 <= cy0 < cy1 <= h):
+            raise ValueError(
+                "core_bounds must be an ordered nonempty in-tile rectangle"
+            )
     _, components, stats, cents = cv2.connectedComponentsWithStats(255 - clean, 8)
     height, width = stats[:, 3], stats[:, 2]
     spans = np.maximum(height, width)
@@ -303,7 +321,14 @@ def _localized_patches(clean, *, max_groups=1000, reference_side=None):
     )
     all_tree = cKDTree(cents[small_ids]) if len(small_ids) else None
     possible_signs = []
-    for _, i, j, k in sorted(candidates.values(), reverse=True)[:max_groups]:
+    ranked = sorted(candidates.values(), reverse=True)
+    if core_bounds is not None:
+        ranked = [
+            item
+            for item in ranked
+            if cx0 <= cents[item[2], 0] < cx1 and cy0 <= cents[item[2], 1] < cy1
+        ]
+    for _, i, j, k in ranked[:max_groups]:
         glyph_ids = (i, j, k)
         vector = cents[k] - cents[i]
         if vector[0] < 0:

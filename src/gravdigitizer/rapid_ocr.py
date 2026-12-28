@@ -261,7 +261,15 @@ def detect_rapid_review_anchors(
         tile = _paper_u8(pixels[ty0:ty1, tx0:tx1])
         clean = _remove_long_components(tile)
         patches, locations, _ = _localized_patches(
-            clean, max_groups=budget, reference_side=max(h, w)
+            clean,
+            max_groups=budget,
+            reference_side=max(h, w),
+            core_bounds=(
+                cx - tx0,
+                cy - ty0,
+                min(x1, cx + tile_size) - tx0,
+                min(y1, cy + tile_size) - ty0,
+            ),
         )
         for patch, (lx, ly) in zip(patches, locations, strict=True):
             x, y = tx0 + lx, ty0 + ly

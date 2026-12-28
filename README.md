@@ -253,6 +253,8 @@ This produces a separate `*.gap_ocr_review.csv` and JSON proposal report with wo
 
 A fresh real development-sheet comparison with the flag on/off retained exactly the same 195 main, 105 review and 311 unmasked feature IDs/geometries and byte-identical mask, with every Z_mGal null. Gap review yielded 10 extra candidates (4 signed readings, 6 unsigned), 2 duplicates and 2 conflicts; one existing physical bridge proposal became conflict/null. These are discovery counts, not manually verified value accuracy or additional digitized contours.
 
+In tiled RapidOCR, overlapping margins provide glyph context but do not consume the owning tile's bounded candidate quota: triplets are filtered by the same half-open core ownership rule before applying the rank cap. Total group budget, ranking, normal OCR settings and gap-first geometry rules are unchanged.
+
 Facing strokes and plausible digits do not certify gravity: survey/profile labels and unrelated numeric text can be recognized, even confidently. A small development case found additional provisional proposals but also a non-gravity text reading; no global value accuracy or gap recall has been established. This review-only feature is deliberately not automatic text removal or geometry reconstruction based on new gap readings.
 
 #### Optional local hydrographic comparison (experimental)
