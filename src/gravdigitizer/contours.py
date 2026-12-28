@@ -613,14 +613,12 @@ def extract_contours(
     sx = ar.shape[1] / native_w
     sy = ar.shape[0] / native_h
     mask = ink_mask(ar, color_mode=color_mode)
-    if text_mask is not None:
-        if text_mask.shape != mask.shape:
-            text_mask = cv2.resize(
-                text_mask.astype(np.uint8),
-                (mask.shape[1], mask.shape[0]),
-                interpolation=cv2.INTER_NEAREST,
-            ).astype(bool)
-        mask &= ~text_mask
+    if text_mask is not None and text_mask.shape != mask.shape:
+        text_mask = cv2.resize(
+            text_mask.astype(np.uint8),
+            (mask.shape[1], mask.shape[0]),
+            interpolation=cv2.INTER_NEAREST,
+        ).astype(bool)
     regions = []
     for idx, region in enumerate(text_regions or []):
         box = (
@@ -631,12 +629,18 @@ def extract_contours(
         regions.append((idx, box, axis))
     h, w = mask.shape
     frame = None
+    # Infer sheet-wide frame/grid geometry from original ink. A remote
+    # OCR proposal must not change the Hough cleanup of unrelated strokes.
     if roi is None and auto_frame:
         frame = detect_map_frame(mask)
         if frame is not None:
             mask &= _frame_interior(mask.shape, frame, max(5.0, min(h, w) * 0.009))
             if remove_grid:
                 mask = _remove_long_grid(mask, frame)
+    # Subtract OCR glyph support only after sheet-wide cleanup is fixed.
+    # Small-component removal, thinning and graph tracing still see the mask.
+    if text_mask is not None:
+        mask &= ~text_mask
     if not mask.any():
         return []
     _, lab, stat, _ = cv2.connectedComponentsWithStats(mask.astype(np.uint8), 8)
