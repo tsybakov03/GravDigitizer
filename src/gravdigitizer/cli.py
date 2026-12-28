@@ -207,6 +207,16 @@ def _build_parser() -> argparse.ArgumentParser:
     e.add_argument("--output", type=Path, help="JSON metrics")
     e.add_argument("--tolerance-m", type=float, default=100.0)
     e.add_argument("--value-tolerance", type=float, default=0.01)
+    e.add_argument(
+        "--arclength-spacing-m",
+        type=float,
+        help="opt in to tangent-aware one-to-one arclength sample support at this metre spacing",
+    )
+    e.add_argument(
+        "--arclength-angle-deg",
+        type=float,
+        help="maximum acute tangent angle for arclength mode (default 20 degrees)",
+    )
     e.add_argument("--prediction-crs")
     e.add_argument("--reference-crs")
     e.add_argument(
@@ -1053,6 +1063,8 @@ def _evaluate(args):
             prediction_value_scale=args.prediction_value_scale,
             clip_to=clip_to,
             clip_crs=clip_crs,
+            arclength_spacing_m=args.arclength_spacing_m,
+            arclength_angle_deg=args.arclength_angle_deg,
         )
         if args.clip_raster is not None:
             metrics["clip_note"] = (

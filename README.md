@@ -154,6 +154,16 @@ gravdigitizer evaluate output/contours.shp reference.shp --tolerance-m 50 --valu
 
 Label metrics default to the `Z_mGal` field when present. For other schemas, select fields explicitly with `--prediction-value-field` and `--reference-value-field` (for example, `dg` in a manually digitized layer). Apply `--prediction-value-scale` or `--reference-value-scale` only for a separately verified encoding; a missing explicitly requested field is an error.
 
+### Optional tangent-aware arclength support / Поддержка по касательной и длине
+
+```text
+gravdigitizer evaluate prediction.gpkg reference.gpkg --tolerance-m 25 --arclength-spacing-m 5 --arclength-angle-deg 20 --output metrics.json
+```
+
+This opt-in mode adds a nested `arclength_match` report without changing the existing geometry or label metrics. Canonically ordered line parts are sampled on a common arclength lattice; a pair needs both the specified distance and acute tangent-angle compatibility (default 20°). Maximum-cardinality bipartite matching permits each sample to count only once, limiting duplicate credit. Both inputs need known CRS metadata and comparison uses a local projected metre CRS, not Web Mercator; use independently verified georeferencing. Prediction/reference support and the harmonic measure are **reference support, not class precision on an incomplete reference**. A short part may have no sample; fragmentation and sampling phase can affect results. Nominal matched length is sample count × spacing, not exact continuous length or correct anomaly values. Label metrics remain separate proximity measures. The example spacing/tolerance are explicit evaluation choices, not calibrated accuracy. For memory safety the mode refuses more than 500,000 samples per layer or 4,000,000 spatial candidate edges before tangent filtering; choose a coarser spacing, smaller tolerance or verified clip explicitly, never silently approximate. No reference is passed into extraction.
+
+**По-русски:** дополнительный режим включается явным `--arclength-spacing-m` (шаг отсчётов в метрах), `--tolerance-m` задаёт допуск расстояния, `--arclength-angle-deg` — допустимый угол между касательными (по умолчанию 20°). Максимальное взаимно-однозначное сопоставление не позволяет многократно зачесть одну эталонную точку. Требуется известная CRS обеих карт и локальная метрическая проекция, а не Web Mercator; привязка должна быть подтверждена отдельно. Результат в `arclength_match` — **поддержка относительно эталона, а не точность классификации при неполном эталоне**. Он чувствителен к шагу, коротким фрагментам и фазе отсчётов; значения поля не проверяет, старые метрики подписей остаются без изменений. При превышении 500 000 отсчётов на слой или 4 000 000 пространственных пар программа завершит оценку с понятным сообщением, без скрытого упрощения: явно увеличьте шаг, уменьшите допуск или ограничьте сравнение подтверждённой областью. Эталон не используется при автоматической оцифровке.
+
 ## Tests
 
 `python -m pytest -q` uses synthetic fixtures; CI runs on Ubuntu and Windows. No private raster or vector test fixture is installed or published. The project still requires quality checks on each new map style, including unbound scans without reliable control, complex legend text and adjacent sheet merging.

@@ -171,6 +171,8 @@ def evaluate_contours(
     reference_value_scale: float = 1.0,
     clip_to: BaseGeometry | Sequence[float] | None = None,
     clip_crs: Any = None,
+    arclength_spacing_m: float | None = None,
+    arclength_angle_deg: float | None = None,
 ) -> dict[str, Any]:
     """Report length-based spatial and label coverage, using metre distances.
 
@@ -188,8 +190,21 @@ def evaluate_contours(
     with zero denominators are returned as None (JSON null). Value fields default
     to ``Z_mGal`` when present; select other fields explicitly. Numeric label
     scales default to one. When the input/reference uses encoded values, supply
-    an explicit scale (including sign, if verified). The files are not changed.
+    an explicit scale (including sign, if verified). The optional arclength
+    mode applies exact maximum-cardinality matching to uniformly spaced,
+    tangent-compatible samples in a local metre CRS. It adds a nested report,
+    leaving all existing proximity and label metrics unchanged. The files are
+    not changed.
     """
+    if arclength_angle_deg is not None and arclength_spacing_m is None:
+        raise ValueError("Arclength angle requires explicit arclength spacing")
+    if arclength_spacing_m is not None:
+        if not isfinite(arclength_spacing_m) or arclength_spacing_m <= 0:
+            raise ValueError("Arclength spacing must be finite and positive")
+        if arclength_angle_deg is not None and (
+            not isfinite(arclength_angle_deg) or not 0 < arclength_angle_deg < 90
+        ):
+            raise ValueError("Arclength angle must be between zero and 90 degrees")
     if not isfinite(tolerance_m) or tolerance_m <= 0:
         raise ValueError("tolerance_m must be positive and finite")
     if not isfinite(value_tolerance) or value_tolerance < 0:
@@ -216,6 +231,15 @@ def evaluate_contours(
         else ("Z_mGal" if "Z_mGal" in reference_frame.columns else None)
     )
     metric = _metric_crs(reference_frame, predicted)
+    if arclength_spacing_m is not None and (
+        metric is None
+        or not _projected_metre(metric)
+        or metric.to_epsg() == 3857
+        or "pseudo-mercator" in metric.name.casefold()
+    ):
+        raise ValueError(
+            "Arclength comparison requires a local projected metre CRS, not Web Mercator"
+        )
     clip: BaseGeometry | None = None
     if clip_to is not None:
         clip = clip_to if isinstance(clip_to, BaseGeometry) else box(*clip_to)
@@ -260,6 +284,18 @@ def evaluate_contours(
         if clip is not None
         else raw_reference
     )
+    arclength = None
+    if arclength_spacing_m is not None:
+        from gravdigitizer.arclength import compare_arclength
+
+        arclength = compare_arclength(
+            (line for line, _ in pred),
+            (line for line, _ in ref),
+            spacing_m=arclength_spacing_m,
+            tolerance_m=tolerance_m,
+            max_angle_deg=20.0 if arclength_angle_deg is None else arclength_angle_deg,
+        )
+        arclength["metric_crs"] = metric.to_string()
     pred_buffer = _coverage_buffer(pred, tolerance_m)
     ref_buffer = _coverage_buffer(ref, tolerance_m)
     pred_length = _total(pred)
@@ -301,7 +337,7 @@ def evaluate_contours(
     label_precision = _ratio(pred_value_match, pred_known)
     label_recall = _ratio(ref_value_match, ref_known)
     pred_near_known = _covered(pred_labeled, _coverage_buffer(ref_labeled, tolerance_m))
-    return {
+    result = {
         "metric_crs": metric.to_string(),
         "tolerance_m": float(tolerance_m),
         "value_tolerance_mgal": float(value_tolerance),
@@ -346,3 +382,6 @@ def evaluate_contours(
         "label_f1": _f1(label_precision, label_recall),
         "label_accuracy_matched": _ratio(pred_value_match, pred_near_known),
     }
+    if arclength is not None:
+        result["arclength_match"] = arclength
+    return result
