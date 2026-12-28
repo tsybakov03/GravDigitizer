@@ -192,6 +192,46 @@ class HydroOverlay:
         self._ids = np.asarray(self._ids, dtype=object)
         self._tree = STRtree(self.segments)
 
+    def _project_candidate(self, geometry, source):
+        key = source.to_wkt()
+        if key not in self._transformers:
+            converter, metadata = _operation(source, self.metric_crs)
+            self._transformers[key] = converter
+            self.candidate_operations[key] = metadata
+        return _reproject(geometry, self._transformers[key])
+
+    def _directional_samples(self, geometry, length, tolerance_m, sample_m, angle_deg):
+        """The unchanged midpoint/direction calculation used by both review modes."""
+        n = max(1, math.ceil(length / sample_m))
+        step = length / n
+        positions = (np.arange(n) + 0.5) * step
+        coords = get_coordinates(line_interpolate_point(geometry, positions))
+        ahead = get_coordinates(
+            line_interpolate_point(geometry, np.minimum(length, positions + sample_m))
+        )
+        behind = get_coordinates(
+            line_interpolate_point(geometry, np.maximum(0.0, positions - sample_m))
+        )
+        v = ahead - behind
+        norms = np.linalg.norm(v, axis=1)
+        axes = np.divide(
+            v, norms[:, None], out=np.zeros_like(v), where=norms[:, None] > 1e-10
+        )
+        pair = self._tree.query(
+            points(coords), predicate="dwithin", distance=tolerance_m
+        )
+        good = np.zeros(n, dtype=bool)
+        matched_i = np.empty(0, dtype=int)
+        matched_j = np.empty(0, dtype=int)
+        if pair.shape[1]:
+            i, j = pair
+            aligned = np.abs(np.sum(axes[i] * self._axes[j], axis=1)) >= math.cos(
+                math.radians(angle_deg)
+            )
+            good[i[aligned]] = True
+            matched_i, matched_j = i[aligned], j[aligned]
+        return step, good, matched_i, matched_j
+
     def match(
         self,
         geometry,
@@ -230,44 +270,16 @@ class HydroOverlay:
             return HydroEvidence(False, 0.0, 0.0, 0.0, "insufficient_geometry")
         if not np.isfinite(get_coordinates(geometry)).all():
             raise ValueError("Candidate geometry contains non-finite coordinates")
-        key = source.to_wkt()
-        if key not in self._transformers:
-            converter, metadata = _operation(source, self.metric_crs)
-            self._transformers[key] = converter
-            self.candidate_operations[key] = metadata
-        geometry = _reproject(geometry, self._transformers[key])
+        geometry = self._project_candidate(geometry, source)
         length = float(geometry.length)
         if not math.isfinite(length):
             raise ValueError("Invalid projected candidate length")
         if length < min_run_m or not len(self.segments):
             return HydroEvidence(False, 0.0, 0.0, length, "insufficient_geometry")
-        n = max(1, math.ceil(length / sample_m))
-        step = length / n
-        positions = (np.arange(n) + 0.5) * step
-        coords = get_coordinates(line_interpolate_point(geometry, positions))
-        ahead = get_coordinates(
-            line_interpolate_point(geometry, np.minimum(length, positions + sample_m))
+        step, good, _, matched_j = self._directional_samples(
+            geometry, length, tolerance_m, sample_m, angle_deg
         )
-        behind = get_coordinates(
-            line_interpolate_point(geometry, np.maximum(0.0, positions - sample_m))
-        )
-        v = ahead - behind
-        norms = np.linalg.norm(v, axis=1)
-        axes = np.divide(
-            v, norms[:, None], out=np.zeros_like(v), where=norms[:, None] > 1e-10
-        )
-        pair = self._tree.query(
-            points(coords), predicate="dwithin", distance=tolerance_m
-        )
-        good = np.zeros(n, dtype=bool)
-        matched_ids = ()
-        if pair.shape[1]:
-            i, j = pair
-            aligned = np.abs(np.sum(axes[i] * self._axes[j], axis=1)) >= math.cos(
-                math.radians(angle_deg)
-            )
-            good[i[aligned]] = True
-            matched_ids = tuple(sorted(set(self._ids[j[aligned]].tolist())))
+        matched_ids = tuple(sorted(set(self._ids[matched_j].tolist())))
         changes = np.diff(np.r_[False, good, False].astype(np.int8))
         runs = (np.flatnonzero(changes == -1) - np.flatnonzero(changes == 1)) * step
         longest = float(np.max(runs, initial=0))
@@ -286,6 +298,17 @@ class HydroOverlay:
         )
         return HydroEvidence(review, coverage, longest, length, reason, matched_ids)
 
+
+def _hydro_fingerprint(path):
+    if path.suffix.casefold() in {".shp", ".gpkg"}:
+        from gravdigitizer.apply_values import layer_fingerprint
+
+        return layer_fingerprint(path)
+    digest = hashlib.sha256()
+    with path.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    return "sha256:" + digest.hexdigest()
 
 def load_hydro_layer(
     path: str | Path,
@@ -323,18 +346,7 @@ def load_hydro_layer(
     ):
         raise ValueError("Hydro layer selection is empty, duplicate or unknown")
 
-    def fingerprint():
-        if path.suffix.casefold() in {".shp", ".gpkg"}:
-            from gravdigitizer.apply_values import layer_fingerprint
-
-            return layer_fingerprint(path)
-        digest = hashlib.sha256()
-        with path.open("rb") as stream:
-            for block in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(block)
-        return "sha256:" + digest.hexdigest()
-
-    original_fingerprint = fingerprint()
+    original_fingerprint = _hydro_fingerprint(path)
     geom = []
     layer_info = []
     for layer in chosen:
@@ -384,7 +396,7 @@ def load_hydro_layer(
                 "indexed_feature_count": len(geom) - before,
             }
         )
-    if fingerprint() != original_fingerprint:
+    if _hydro_fingerprint(path) != original_fingerprint:
         raise ValueError("Hydro source changed during loading")
     overlay = HydroOverlay(geom, metric_crs=target)
     overlay.metadata = {

@@ -404,6 +404,17 @@ def _build_parser() -> argparse.ArgumentParser:
     ocr_review.add_argument("--label-step", type=float)
     ocr_review.add_argument("--label-scale", type=float, default=1.0)
     ocr_review.add_argument("--implicit-decimal-places", type=int, default=0)
+    hydro_review = sub.add_parser(
+        "hydro-review", help="standalone local hydrographic interval evidence; never cut or classify a contour"
+    )
+    hydro_review.add_argument("--input", type=Path, required=True)
+    hydro_review.add_argument("--hydro-layer", type=Path, required=True)
+    hydro_review.add_argument("--output", type=Path, required=True, help="fresh GeoPackage (+ .gpkg.review.json)")
+    hydro_review.add_argument("--metric-crs", required=True, help="appropriate projected metre CRS (not Web Mercator)")
+    hydro_review.add_argument("--input-layer", help="one candidate layer; required for multi-layer input")
+    hydro_review.add_argument("--hydro-layer-name", action="append", help="repeat to select local hydrographic layers")
+    hydro_review.add_argument("--hydro-source-crs", help="explicit independently known CRS for hydro layer without CRS metadata")
+    hydro_review.add_argument("--min-run-m", type=float, default=300.0, help="minimum continuous aligned sample run in metres (300 default)")
     candidate_review = sub.add_parser(
         "review-candidates", help="offline assisted review of completed automatic candidates; no input changes"
     )
@@ -1361,6 +1372,22 @@ def _ocr_review(args):
         return 2
 
 
+def _hydro_review(args):
+    from gravdigitizer.hydro_review import create_hydro_review
+
+    try:
+        result = create_hydro_review(
+            args.input, args.hydro_layer, args.output, metric_crs=args.metric_crs,
+            input_layer=args.input_layer, hydro_layers=args.hydro_layer_name,
+            hydro_source_crs=args.hydro_source_crs, min_run_m=args.min_run_m,
+        )
+        print(f"{result['interval_count']} hydrographic interval review suggestions in {args.output}. No parent or Z changed.")
+        return 0
+    except (OSError, ValueError, TypeError, RuntimeError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 2
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.command == "inspect":
@@ -1371,6 +1398,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _review(args)
     if args.command == "ocr-review":
         return _ocr_review(args)
+    if args.command == "hydro-review":
+        return _hydro_review(args)
     if args.command == "review-candidates":
         from gravdigitizer.candidate_review import serve_review
         try:
