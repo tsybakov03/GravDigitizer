@@ -392,6 +392,18 @@ def _build_parser() -> argparse.ArgumentParser:
         help="label mode: same world-file used when digitizing",
     )
     review.add_argument("--overwrite", action="store_true")
+    ocr_review = sub.add_parser(
+        "ocr-review", help="standalone native-pixel local RapidOCR proposals; never trace or assign Z"
+    )
+    ocr_review.add_argument("input", type=Path)
+    ocr_review.add_argument("--output", type=Path, required=True, help="fresh CSV (+ .review.json provenance) or JSON")
+    ocr_review.add_argument("--max-groups", type=int, default=200, help="candidate group budget (1–1000; 200 default, 500 for more review proposals)")
+    ocr_review.add_argument("--ocr-confidence", type=float, default=0.8)
+    ocr_review.add_argument("--roi", nargs=4, type=int, metavar=("X0", "Y0", "X1", "Y1"), help="native pixel ROI; upper bounds exclusive")
+    ocr_review.add_argument("--label-range", nargs=2, type=float, metavar=("LOW", "HIGH"))
+    ocr_review.add_argument("--label-step", type=float)
+    ocr_review.add_argument("--label-scale", type=float, default=1.0)
+    ocr_review.add_argument("--implicit-decimal-places", type=int, default=0)
     candidate_review = sub.add_parser(
         "review-candidates", help="offline assisted review of completed automatic candidates; no input changes"
     )
@@ -1331,6 +1343,24 @@ def _review(args):
         return 2
 
 
+def _ocr_review(args):
+    from gravdigitizer.ocr_review import create_ocr_review
+
+    try:
+        result = create_ocr_review(
+            args.input, args.output, max_groups=args.max_groups,
+            min_confidence=args.ocr_confidence, roi=tuple(args.roi) if args.roi else None,
+            value_range=tuple(args.label_range) if args.label_range else None,
+            value_step=args.label_step, value_scale=args.label_scale,
+            implicit_decimal_places=args.implicit_decimal_places,
+        )
+        print(f"{result['anchor_count']} native-pixel provisional OCR proposals: {args.output}. No contours, masks or Z written.")
+        return 0
+    except (OSError, ValueError, TypeError, RuntimeError) as error:
+        print(f"Error: {error}", file=sys.stderr)
+        return 2
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = _build_parser().parse_args(argv)
     if args.command == "inspect":
@@ -1339,6 +1369,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return _digitize(args)
     if args.command == "review":
         return _review(args)
+    if args.command == "ocr-review":
+        return _ocr_review(args)
     if args.command == "review-candidates":
         from gravdigitizer.candidate_review import serve_review
         try:

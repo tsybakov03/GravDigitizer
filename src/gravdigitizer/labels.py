@@ -12,6 +12,8 @@ from pathlib import Path
 
 import numpy as np
 
+_OCR_REVIEW_SCHEMA = "gravdigitizer.ocr-review.v1"
+
 _PROVISIONAL_SOURCES = frozenset(
     {"ocr_unsigned", "rapid_ocr_unsigned", "rapid_ocr_review"}
 )
@@ -52,12 +54,17 @@ def load_label_anchors(path: str | Path) -> list[LabelAnchor]:
     if path.suffix.casefold() == ".json":
         data = json.loads(path.read_text(encoding="utf-8-sig"))
         if isinstance(data, dict):
+            if data.get("schema") == _OCR_REVIEW_SCHEMA:
+                raise ValueError("provisional RapidOCR review file: approve and export as manual")
             data = data.get("anchors")
         if not isinstance(data, list):
             raise ValueError("JSON label file must contain an array of anchors")
     elif path.suffix.casefold() == ".csv":
         with path.open(encoding="utf-8-sig", newline="") as stream:
-            data = list(csv.DictReader(stream))
+            reader = csv.DictReader(stream)
+            if "ocr_review_schema" in (reader.fieldnames or []):
+                raise ValueError("provisional RapidOCR review file: approve and export as manual")
+            data = list(reader)
     else:
         raise ValueError("label file must be .csv or .json")
     anchors = []

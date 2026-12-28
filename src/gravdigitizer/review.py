@@ -167,6 +167,9 @@ def create_review(
         image = Image.fromarray(raster.image)
         width, height = raster.width, raster.height
         if existing_anchors is not None:
+            from gravdigitizer.ocr_review import verify_native_review_artifact
+
+            verify_native_review_artifact(existing_anchors, input_path, raster)
             anchors = [
                 {
                     "x": float(a.x),

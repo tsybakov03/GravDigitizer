@@ -414,4 +414,13 @@ gravdigitizer review maps/sheet.tif --output output/rapid-review.html --anchors 
 
 RapidOCR runs locally, with no external OCR service or transfer of map pixels. It is **review-only**, even if the sheet's calibrated range, step or sign convention is supplied. Every RapidOCR token is provisional (`rapid_ocr_review` for signed candidates; `rapid_ocr_unsigned` for magnitude with unresolved sign); raw text and engine provenance are preserved in JSON/CSV. Open the review HTML, verify each candidate on the map (select its sign explicitly when unknown), approve, and download a manual CSV for `--labels`. Raw provisional RapidOCR CSV is not accepted as manual inference input. Set `ocr_engine` per-file in a manifest to opt into RapidOCR for selected sheets; the default is `tesseract`.
 
+For a **standalone, review-only** higher-recall search, without contour extraction:
+
+```text
+gravdigitizer ocr-review maps/sheet.tif --output output/expanded.anchors.csv --max-groups 500 --label-step 0.5 --implicit-decimal-places 1
+gravdigitizer review maps/sheet.tif --max-dimension 0 --output output/expanded.html --anchors output/expanded.anchors.csv
+```
+
+Use the label-step and decimal settings only when independently verified for your sheet. Unsigned readings always stay sign-unknown in this command. It accepts a native half-open `--roi`, explicit label-range/step/scale/decimal settings, and `--max-groups` from 1 to 1000 (default 200). It does not resample or rectify the raster, trace vectors, create masks, write Z, or modify `digitize`. Output paths must be fresh. CSV includes a companion `.csv.review.json` with source and pixel fingerprints, settings and all proposals; keep both together, or use a self-contained `.json` output. The offline review refuses a mismatched or resampled source and requires explicit approval; raw files cannot be loaded with `--labels`. Larger budgets can find more labels **and** false readings; this is not contour-association evidence.
+
 A local development comparison of 20 manually centered/oriented historical label crops yielded 19/20 correct RapidOCR recognitions, versus 6/20 with Tesseract. This was an **isolated recognition test**, not full-sheet candidate detection or end-to-end contour/value validation, and should not be extrapolated to arbitrary maps or used to estimate final vector accuracy. Candidate grouping/localization and sign association still require review. The optional CI smoke tests installation/imports without running the model; actual Windows ONNX inference has not been verified by this Linux development run.
